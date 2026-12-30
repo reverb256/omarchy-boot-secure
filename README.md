@@ -26,6 +26,16 @@ go test -race -shuffle=on ./...
 go build -ldflags "-X main.version=0.1.0" -o omarchy-boot-secure .
 ```
 
+Experiment: the same tool is being ported to the Blood language in
+[`blood/`](blood) (issue #1, PR #2). Its checks run from that directory:
+
+```sh
+cd blood
+blood test && blood check && blood lint
+```
+
+The Go binary above stays the shipped program until the port reaches parity.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
