@@ -1,0 +1,76 @@
+namespace omarchy_boot_secure
+
+@derive(Eq, Show)
+pub enum Arch { X86_64, AArch64, Other { name: str } }
+
+pub fn efi_arch_suffix(arch: Arch) -> Option<str> {
+    match arch {
+        .X86_64 => .Some("x64"),
+        .AArch64 => .Some("aa64"),
+        .Other { .. } => .None,
+    }
+}
+
+pub fn default_signed_loader(arch: Arch) -> str {
+    let suffix = match efi_arch_suffix(arch) {
+        .Some(s) => s,
+        .None => "x64",
+    }
+    "/usr/lib/systemd/boot/efi/systemd-boot${suffix}.efi.signed"
+}
+
+// Match an ACPI table name under /sys/firmware/acpi/tables: bare signature or
+// numbered instance (<sig>1 .. <sig>999).
+pub fn is_acpi_table_name(name: str, sig: str) -> bool {
+    if !name.starts_with(sig) { return false }
+    let rest = name[sig.len()..]
+    if rest == "" { return true }
+    if rest.len() > 3 || rest.byte(0) == 48 { return false }
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c < 48 || c > 57 { return false }
+    }
+    true
+}
+
+priv fn parse_digits(s: str) -> Option<u64> {
+    if s == "" { return .None }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 48 || c > 57 { return .None }
+    }
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+// True when kver is an x86_64 Omarchy kernel new enough to wake the HP ZBook
+// Ultra G3a 16 under Secure Boot (7.3.10-6 or newer).
+pub fn zbook_sleep_fixed(kver: str) -> bool {
+    let rest = strip_any_suffix(kver)
+    let rest = match rest {
+        .Some(v) => v,
+        .None => return false,
+    }
+    // Split into kernel version and release part.
+    let dash = match find_byte(rest, 45) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let ver_part = "${rest[0..dash]}"
+    let rel_part = "${rest[dash + 1..]}"
+    let parts = ver_part.split(".")
+    if parts.len() != 3 { return false }
+    let v0 = match parse_digits(parts[0]) { .Some(x) => x, .None => return false }
+    let v1 = match parse_digits(parts[1]) { .Some(x) => x, .None => return false }
+    let v2 = match parse_digits(parts[2]) { .Some(x) => x, .None => return false }
+    let v3 = match parse_digits(rel_part) { .Some(x) => x, .None => return false }
+    v0 > 7 || (v0 == 7 && (v1 > 3 || (v1 == 3 && (v2 > 10 || (v2 == 10 && v3 >= 6)))))
+}
+
+priv fn strip_any_suffix(kver: str) -> Option<str> {
+    for suffix in ["-omarchy", "-omarchy-eevdf", "-omarchy-muqss"] {
+        if kver.ends_with(suffix) {
+            return .Some("${kver[0..kver.len() - suffix.len()]}")
+        }
+    }
+    .None
+}

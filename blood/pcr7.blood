@@ -1,0 +1,262 @@
+namespace omarchy_boot_secure
+
+priv fn eq_str(a: [u8], s: str) -> bool {
+    if a.len() != s.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+pub const PCR_SECURE_BOOT: u32 = 7
+pub const TPM_MAX_PCRS: u32 = 24
+pub const EV_NO_ACTION: u32 = 0x00000003
+pub const EV_EFI_VARIABLE_AUTHORITY: u32 = 0x800000e0
+pub const TPM_ALG_SHA1: u16 = 0x0004
+pub const TPM_ALG_SHA256: u16 = 0x000b
+
+// UEFI variable name "db" in UTF-16LE without NUL terminator.
+priv const UEFI_DB_NAME_UTF16LE: [u8; 4] = [100, 0, 98, 0]
+
+// Validate a PCR 7 EV_EFI_VARIABLE_AUTHORITY payload and return the X.509 DER
+// certificate when it belongs to UEFI variable db and its digest matches
+// eventData under alg. None means the event is for another variable.
+pub fn parse_pcr7_db_authority_cert(
+    event_data: [u8],
+    alg: u16,
+    digest: [u8],
+) -> Option<Vec<u8>> fails { BootError } {
+    let event_size = event_data.len()
+    if event_size < 32 {
+        fail BootError.Bad { message: "truncated UEFI_VARIABLE_DATA ($event_size bytes) in PCR 7 authority event" }
+    }
+    let name_chars = read_u64_le(event_data, 16)
+    let data_len = read_u64_le(event_data, 24)
+    let rem = event_size - 32
+    if name_chars > rem / 2 {
+        fail BootError.Bad { message: "UEFI_VARIABLE_DATA UnicodeNameLength $name_chars exceeds payload ($rem bytes)" }
+    }
+    let name_bytes = name_chars * 2
+    if data_len > rem - name_bytes {
+        fail BootError.Bad { message: "UEFI_VARIABLE_DATA VariableDataLength $data_len exceeds payload (${rem - name_bytes} bytes)" }
+    }
+    let var_name = event_data[32..32 + name_bytes]
+    let guid_ok = bytes_eq_fixed(event_data[0..16], EFI_SEC_DB_GUID_WIRE)
+    let name_ok = bytes_eq(var_name, UEFI_DB_NAME_UTF16LE)
+    if !guid_ok || !name_ok { return .None }
+    if data_len != rem - name_bytes {
+        fail BootError.Bad { message: "trailing bytes in PCR 7 db authority event ($data_len declared, ${rem - name_bytes} present)" }
+    }
+    let var_data = event_data[32 + name_bytes..32 + name_bytes + data_len]
+    if var_data.len() <= 16 {
+        fail BootError.Bad { message: "truncated EFI_SIGNATURE_DATA (${var_data.len()} bytes) in PCR 7 db authority event" }
+    }
+    if alg == TPM_ALG_SHA256 {
+        if digest.len() != 32 {
+            fail BootError.Bad { message: "PCR 7 db authority event missing valid SHA-256 digest" }
+        }
+        let want = sha256(event_data)
+        if !bytes_eq(digest, want) {
+            fail BootError.Bad { message: "PCR 7 db authority event SHA-256 digest mismatch" }
+        }
+    } else if alg == TPM_ALG_SHA1 {
+        if digest.len() != 20 {
+            fail BootError.Bad { message: "PCR 7 db authority event missing valid SHA-1 digest" }
+        }
+        let want = sha1(event_data)
+        if !bytes_eq(digest, want) {
+            fail BootError.Bad { message: "PCR 7 db authority event SHA-1 digest mismatch" }
+        }
+    } else {
+        fail BootError.Bad { message: "unsupported PCR 7 db authority digest algorithm $alg" }
+    }
+    // VariableData is EFI_SIGNATURE_DATA: SignatureOwner[16] + SignatureData.
+    .Some(var_data[16..].to_vec())
+}
+
+// Parse fixed 32-byte TCG_PCClientPCREvent records (TCG 1.2 log format).
+pub fn parse_legacy_sha1_pcr7_db_authorities(raw: [u8]) -> Vec<Vec<u8>> fails { BootError } {
+    let total = raw.len()
+    let certs = Vec.new<Vec<u8>>()
+    let off: u64 = 0
+    while off < total {
+        if total - off < 32 {
+            fail BootError.Bad { message: "truncated TCG_PCClientPCREvent header at offset $off" }
+        }
+        let pcr_index = read_u32_le(raw, off)
+        let event_type = read_u32_le(raw, off + 4)
+        let digest = raw[off + 8..off + 28]
+        let event_size = read_u32_le(raw, off + 28).to_u64()
+        let rec_off = off
+        off += 32
+
+        if event_type == 0 {
+            fail BootError.Bad { message: "unexpected TPM event type 0x0 (PCR $pcr_index) at offset $rec_off" }
+        }
+        if event_type != EV_NO_ACTION && pcr_index >= TPM_MAX_PCRS {
+            fail BootError.Bad { message: "invalid PCR index $pcr_index in TCG_PCClientPCREvent at offset $rec_off" }
+        }
+        if total - off < event_size {
+            fail BootError.Bad { message: "truncated TCG_PCClientPCREvent payload ($event_size bytes) at offset $off" }
+        }
+        let event_data = raw[off..off + event_size]
+        off += event_size
+
+        if pcr_index == PCR_SECURE_BOOT && event_type == EV_EFI_VARIABLE_AUTHORITY {
+            let cert = parse_pcr7_db_authority_cert(event_data, TPM_ALG_SHA1, digest)?
+            if cert is .Some(c) { certs.push(c) }
+        }
+    }
+    certs
+}
+
+// Parse a firmware TPM event log (binary_bios_measurements) in either TCG 2.0
+// Crypto Agile format (Spec ID Event03) or legacy TCG 1.2 SHA-1 format.
+pub fn parse_tpm2_pcr7_db_authorities(raw: [u8]) -> Vec<Vec<u8>> fails { BootError } {
+    let total = raw.len()
+    if total < 32 {
+        fail BootError.Bad { message: "TPM event log too short ($total bytes)" }
+    }
+    let header_pcr = read_u32_le(raw, 0)
+    let header_type = read_u32_le(raw, 4)
+    let spec_size = read_u32_le(raw, 28).to_u64()
+    if header_pcr != 0 || header_type != EV_NO_ACTION {
+        return parse_legacy_sha1_pcr7_db_authorities(raw)?
+    }
+    if spec_size < 16 || spec_size > total - 32 {
+        fail BootError.Bad { message: "invalid TCG_EfiSpecIdEvent size $spec_size (total $total)" }
+    }
+    let spec = raw[32..32 + spec_size]
+    let sig = spec[0..15]
+    let sig_nul = spec[15] == 0
+    let is_00 = sig_nul && eq_str(sig, "Spec ID Event00")
+    let is_02 = sig_nul && eq_str(sig, "Spec ID Event02")
+    let is_03 = sig_nul && eq_str(sig, "Spec ID Event03")
+    if is_00 || is_02 {
+        if spec_size < 25 {
+            fail BootError.Bad { message: "truncated Spec ID Event header ($spec_size bytes)" }
+        }
+        let vendor_size = spec[24].to_u64()
+        if vendor_size > spec_size - 25 {
+            fail BootError.Bad { message: "truncated Spec ID Event vendorInfo ($vendor_size bytes)" }
+        }
+        return parse_legacy_sha1_pcr7_db_authorities(raw[32 + spec_size..])?
+    }
+    if !is_03 {
+        fail BootError.Bad { message: "unsupported TPM event log signature" }
+    }
+    if spec_size < 28 {
+        fail BootError.Bad { message: "invalid TCG_EfiSpecIdEvent size $spec_size (total $total)" }
+    }
+
+    let num_algs = read_u32_le(spec, 24).to_u64()
+    if num_algs == 0 || num_algs > (spec_size - 28) / 4 {
+        fail BootError.Bad { message: "invalid TPM algorithm count $num_algs in Spec ID Event03" }
+    }
+    let alg_sizes = Map.new<u16, u16>()
+    for i in 0..num_algs {
+        let pos = 28 + i * 4
+        let alg_id = read_u16_le(spec, pos)
+        let dsize = read_u16_le(spec, pos + 2)
+        if dsize == 0 {
+            fail BootError.Bad { message: "zero digest size for TPM algorithm $alg_id" }
+        }
+        if alg_sizes.contains(alg_id) {
+            fail BootError.Bad { message: "duplicate TPM algorithm $alg_id in Spec ID Event03" }
+        }
+        alg_sizes.insert(alg_id, dsize)
+    }
+    let vendor_off = 28 + num_algs * 4
+    if vendor_off >= spec_size {
+        fail BootError.Bad { message: "truncated TCG_EfiSpecIdEvent vendorInfoSize" }
+    }
+    let vendor_size = spec[vendor_off].to_u64()
+    if vendor_size > spec_size - vendor_off - 1 {
+        fail BootError.Bad { message: "truncated TCG_EfiSpecIdEvent vendorInfo ($vendor_size bytes)" }
+    }
+
+    let want_alg = if alg_sizes.contains(TPM_ALG_SHA256) {
+        TPM_ALG_SHA256
+    } else if alg_sizes.contains(TPM_ALG_SHA1) {
+        TPM_ALG_SHA1
+    } else {
+        fail BootError.Bad { message: "event log Spec ID Event03 declares neither SHA-256 nor SHA-1" }
+    }
+
+    let certs = Vec.new<Vec<u8>>()
+    let off: u64 = 32 + spec_size
+    while off < total {
+        if total - off < 12 {
+            fail BootError.Bad { message: "truncated TCG_PCR_EVENT2 header at offset $off" }
+        }
+        let pcr_index = read_u32_le(raw, off)
+        let event_type = read_u32_le(raw, off + 4)
+        let digest_count = read_u32_le(raw, off + 8).to_u64()
+        let hdr_off = off
+        off += 12
+
+        if digest_count > alg_sizes.len() {
+            fail BootError.Bad { message: "invalid digest count $digest_count at offset $hdr_off (max ${alg_sizes.len()})" }
+        }
+        if digest_count == 0 && event_type != EV_NO_ACTION {
+            fail BootError.Bad { message: "zero digests for event type $event_type at offset $hdr_off" }
+        }
+        let seen = Vec.new<u16>()
+        let want_pos: Option<(u64, u64)> = .None
+        for _ in 0..digest_count {
+            if total - off < 2 {
+                fail BootError.Bad { message: "truncated digest algorithm ID at offset $off" }
+            }
+            let alg_id = read_u16_le(raw, off)
+            off += 2
+            let dsize = match alg_sizes.lookup(alg_id) {
+                .Some(d) => d.to_u64(),
+                .None => fail BootError.Bad { message: "unknown TPM digest algorithm $alg_id at offset $off" },
+            }
+            if seen.contains(alg_id) {
+                fail BootError.Bad { message: "duplicate TPM digest algorithm $alg_id at offset $off" }
+            }
+            seen.push(alg_id)
+            if total - off < dsize {
+                fail BootError.Bad { message: "truncated digest payload ($dsize bytes) at offset $off" }
+            }
+            if alg_id == want_alg { want_pos = .Some((off, dsize)) }
+            off += dsize
+        }
+
+        if total - off < 4 {
+            fail BootError.Bad { message: "truncated event size at offset $off" }
+        }
+        let event_size = read_u32_le(raw, off).to_u64()
+        off += 4
+        if total - off < event_size {
+            fail BootError.Bad { message: "truncated event payload ($event_size bytes) at offset $off" }
+        }
+        let event_data = raw[off..off + event_size]
+        off += event_size
+
+        if pcr_index == PCR_SECURE_BOOT && event_type == EV_EFI_VARIABLE_AUTHORITY {
+            let dp = match want_pos {
+                .Some(v) => v,
+                .None => fail BootError.Bad { message: "PCR 7 db authority event missing valid digest" },
+            }
+            let digest = raw[dp.0..dp.0 + dp.1]
+            let cert = parse_pcr7_db_authority_cert(event_data, want_alg, digest)?
+            if cert is .Some(c) { certs.push(c) }
+        }
+    }
+    certs
+}
+
+pub fn check_pcr7_authority(c: Config, ca_der: Vec<u8>) -> (bool, str) needs { std.sys.Fs } {
+    let log_path = std.path.join(std.path.join(std.path.join(c.sys_dir, "kernel"), "security"), "tpm0/binary_bios_measurements")
+    let raw = try { std.sys.Fs.read(log_path)? } catch { _ => return (false, "${log_path} (cannot read)") }
+    let certs = try { parse_tpm2_pcr7_db_authorities(raw)? } catch { _ => return (false, "parse failed") }
+    for cert in certs {
+        if cert == ca_der { return (true, "Omarchy CA verified by firmware") }
+    }
+    if certs.len() == 0 {
+        return (false, "no PCR 7 db authority events; cannot confirm firmware verified boot images")
+    }
+    (false, "${certs.len()} PCR 7 db authority event(s), none matched Omarchy CA")
+}

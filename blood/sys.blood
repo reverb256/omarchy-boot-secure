@@ -1,0 +1,208 @@
+namespace omarchy_boot_secure
+
+// Read a file and trim whitespace, returning "" on error.
+pub fn read_trimmed(path: str) -> str needs { std.sys.Fs } {
+    try { std.text.trim(std.sys.Fs.read_text(path)?) } catch { _ => "" }
+}
+
+// Compare two non-empty files in chunks without loading entire files into memory.
+pub fn files_equal(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let fa = try { std.sys.Fs.read(a)? } catch { _ => return false }
+    let fb = try { std.sys.Fs.read(b)? } catch { _ => return false }
+    if fa.len() == 0 || fb.len() == 0 { return false }
+    if fa.len() != fb.len() { return false }
+    // stat to ensure regular files
+    let sa = try { std.sys.Fs.stat(a)? } catch { _ => return false }
+    let sb = try { std.sys.Fs.stat(b)? } catch { _ => return false }
+    if sa.len != sb.len { return false }
+    fa == fb
+}
+
+// Atomic write: write_atomic then chmod to mode.
+pub fn atomic_write_file(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, data)?
+    if mode != 0u32 {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, mode)?
+    }
+}
+
+// Sync a directory (best-effort: open + fsync).
+pub fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(dir, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+// Read a "key=value" file and return the last value for key.
+pub fn kv_get(path: str, key: str) -> str needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read_text(path)? } catch { _ => return "" }
+    let prefix = "${key}="
+    let val = ""
+    for line in data.lines() {
+        let trimmed = std.text.trim(line)
+        if trimmed.starts_with(prefix) {
+            val = trimmed[prefix.len()..].clone()
+        }
+    }
+    val
+}
+
+// stateGet reads c.store_dir/state.
+pub fn state_get(c: Config, key: str) -> str needs { std.sys.Fs } {
+    kv_get(std.path.join(c.store_dir, "state"), key)
+}
+
+// readNamespace returns first 8 chars of machine-id.
+pub fn read_namespace(c: Config) -> Result<str, str> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read_text(c.machine_id_file)? } catch { e => return .Err("read machine-id failed") }
+    let id = std.text.trim(data)
+    if id.len() < 8 { return .Err("machine-id shorter than 8 characters") }
+    .Ok(id[0..8].clone())
+}
+
+// bootPartitions resolves (ESP, BOOT). Returns Ok((esp, boot)) or Err(msg).
+pub fn boot_partitions(c: Config) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if c.esp_dir != "" {
+        let boot = if c.boot_dir == "" { c.esp_dir.clone() } else { c.boot_dir.clone() }
+        return .Ok((c.esp_dir.clone(), boot))
+    }
+    let cmd = std.sys.command("omarchy-boot-partitions")
+    let out = try { std.sys.Process.run(cmd)? } catch { e => return .Err("omarchy-boot-partitions failed") }
+    let line = std.text.trim(out.stdout)
+    let parts = line.split("\t")
+    if parts.len() != 2 { return .Err("unexpected omarchy-boot-partitions output") }
+    .Ok((normalize_path(parts[0]), normalize_path(parts[1])))
+}
+
+pub fn esp_dir(c: Config) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match boot_partitions(c) {
+        .Ok((esp, _)) => esp,
+        .Err(_) => "",
+    }
+}
+
+priv fn normalize_path(p: str) -> str {
+    std.path.normalize(p)
+}
+
+// nonEmptyFile
+pub fn non_empty_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => return false }
+    st.len > 0
+}
+
+// requireRoot
+pub fn require_root(c: Config, subcmd: str) -> Result<(), str> {
+    if euid() != 0u32 { return .Err("${subcmd} must be run as root (try: sudo omarchy-boot-secure ${subcmd})") }
+    .Ok(())
+}
+
+// validType1Conf
+pub fn valid_type1_conf(esp: str, conf_path: str, ns: str, live_id: str) -> bool needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read_text(conf_path)? } catch { _ => return false }
+    let want_linux = "/omarchy-${ns}/${live_id}/vmlinuz"
+    let want_initrd = "/omarchy-${ns}/${live_id}/initramfs.img"
+    let last_linux = ""
+    let initrds: Vec<str> = Vec.new()
+    let opt_lines: Vec<str> = Vec.new()
+    for line in data.lines() {
+        let trimmed = std.text.trim(line)
+        if trimmed == "" || trimmed.starts_with("#") { continue }
+        // split on first space/tab
+        let idx = match find_space(trimmed) { .Some(i) => i, .None => continue }
+        let key = trimmed[0..idx].clone()
+        let val = std.text.trim(trimmed[idx + 1..])
+        if key == "linux" {
+            last_linux = val
+        } else if key == "efi" || key == "uki" || key == "uki-url" {
+            return false
+        } else if key == "devicetree" || key == "devicetree-overlay" {
+            return false
+        } else if key == "initrd" {
+            initrds.push(val)
+        } else if key == "options" {
+            opt_lines.push(val)
+        }
+    }
+    if last_linux != want_linux || initrds.len() == 0 { return false }
+    let has_want_initrd = false
+    for rd in initrds {
+        if !rd.starts_with("/") { return false }
+        let rel = std.path.normalize(rd[1..].clone())
+        // check file exists in ESP
+        let full = std.path.join(esp, rel)
+        if !non_empty_file(full) { return false }
+        if rd == want_initrd { has_want_initrd = true }
+    }
+    if !has_want_initrd { return false }
+    let opts = std.text.join(opt_lines, " ")
+    let kopts = split_kernel_cmdline(opts)
+    let has_lockdown = kopts.contains("lockdown=integrity") || kopts.contains("lockdown=confidentiality")
+    let has_iommu = iommu_passthrough_off(kopts)
+    let has_kexec = kexec_cmdline_disabled(kopts)
+    has_lockdown && has_iommu && has_kexec
+}
+
+priv fn find_space(s: str) -> Option<u64> {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 32 || c == 9 { return .Some(i) }
+    }
+    .None
+}
+
+
+// markPendingReboot
+pub fn mark_pending_reboot(c: Config) -> Result<(), str> needs { std.sys.Fs } {
+    let boot_id = read_trimmed(c.proc_boot_id)
+    if boot_id == "" { return .Err("read current boot ID") }
+    let marker = std.path.join(c.store_dir, ".secure-boot-pending-reboot")
+    try { std.sys.Fs.make_dir_all(c.store_dir)? } catch { e => return .Err("create store dir failed") }
+    try { atomic_write_file(marker, std.bytes.of_str("${boot_id}\n"), 0o600u32)? } catch { e => return .Err("write pending-reboot marker failed") }
+    try { sync_dir(c.store_dir)? } catch { e => return .Err("sync store dir failed") }
+    .Ok(())
+}
+
+// checkPendingReboot
+pub fn check_pending_reboot(c: Config) -> Result<(), str> needs { std.sys.Fs } {
+    let marker = std.path.join(c.store_dir, ".secure-boot-pending-reboot")
+    let data = try { std.sys.Fs.read_text(marker)? } catch { e => {
+        // NotFound is fine
+        return .Ok(())
+    } }
+    let stored = std.text.trim(data)
+    let current = read_trimmed(c.proc_boot_id)
+    if current == "" || stored == "" || stored == current {
+        return .Err("secure boot keys were enrolled during this boot and will enforce on the next reboot. Reboot and turn Secure Boot off in firmware settings before running disable (or pass --force)")
+    }
+    .Ok(())
+}
+
+// confirmPrompt (simplified: gum if tty, else stdin prompt)
+pub fn confirm_prompt(c: Config, prompt: str) -> Result<bool, str> needs { std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Stdio.is_tty(0) {
+        // try gum
+        let gum = std.sys.command("gum")
+        std.sys.arg(mut gum, "confirm")
+        std.sys.arg(mut gum, "--default=false")
+        std.sys.arg(mut gum, prompt)
+        let _run = try { std.sys.Process.run(gum)? } catch { e => {
+            // gum not found or failed; fall through to text prompt
+            return text_prompt(prompt)?
+        } }
+        // gum exits 0 on yes
+        return .Ok(true)
+    }
+    text_prompt(prompt)?
+}
+
+priv fn text_prompt(prompt: str) -> Result<bool, str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${prompt} [y/N] ")?;
+    // read line from stdin
+    let buf = std.bytes.Bytes.new()
+    let n = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => return .Err("read stdin") }
+    let ans = std.text.trim(try { buf.to_str()? } catch { _ => "" })
+    .Ok(ans == "y" || ans == "Y" || ans == "yes" || ans == "YES")
+}

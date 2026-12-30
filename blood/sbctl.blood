@@ -1,0 +1,327 @@
+namespace omarchy_boot_secure
+
+@derive(std.Json)
+struct SbctlFileEntry { output_file: str = "", file: str = "" }
+
+// firmwareKeyWriteMode enum
+@derive(Copy)
+pub enum FirmwareKeyWriteMode {
+    Setup,
+    Audit,
+    User,
+}
+
+// backupEFIVars: creates a backup dir of efivars.
+pub fn backup_efi_vars(c: Config, esp: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let backup_root = std.path.join(c.store_dir, "efivars-backup")
+    let root_exists = try { std.sys.Fs.exists(backup_root)? } catch { _ => false }
+    if root_exists {
+        std.sys.Fs.make_dir_all(backup_root)?
+    } else {
+        std.sys.Fs.create_dir_mode(backup_root, 0o700u32)?
+    }
+    let ts = std.sys.Clock.wall()
+    let stamp = ""
+    std.time.push_civil(mut stamp, std.time.utc(ts), "%Y%m%dT%H%M%SZ")
+    let backup_dir = std.path.join(backup_root, stamp)
+    std.sys.Fs.create_dir_mode(backup_dir, 0o700u32)?
+    let global_guid = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    let secdb_guid = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+    let vars = ["PK-${global_guid}", "KEK-${global_guid}", "db-${secdb_guid}", "dbx-${secdb_guid}"]
+    let copied: u64 = 0
+    for v in vars {
+        let src = std.path.join(c.efivars_dir, v)
+        let data = try { std.sys.Fs.read(src)? } catch { _ => continue }
+        let dst = std.path.join(backup_dir, v)
+        atomic_write_file(dst, data, 0o600u32)?
+        copied = copied + 1
+    }
+    sync_dir(backup_dir)?
+    sync_dir(backup_root)?
+    .Ok(backup_dir)
+}
+
+// isASUSOrGigabyte
+pub fn is_asus_or_gigabyte(c: Config) -> bool needs { std.sys.Fs } {
+    let v1 = std.text.lower(read_trimmed(std.path.join(c.sys_dir, "class/dmi/id/sys_vendor")))
+    let v2 = std.text.lower(read_trimmed(std.path.join(c.sys_dir, "class/dmi/id/board_vendor")))
+    v1.contains("asus") || v1.contains("gigabyte") || v2.contains("asus") || v2.contains("gigabyte")
+}
+
+// hasDefaultEFIVars
+pub fn has_default_efi_vars(c: Config) -> bool needs { std.sys.Fs } {
+    let pk = std.path.join(c.efivars_dir, "PK")
+    non_empty_file(pk)
+}
+
+// pkPresent
+pub fn pk_present(c: Config) -> bool needs { std.sys.Fs } {
+    let pk = std.path.join(c.efivars_dir, "PK")
+    non_empty_file(pk)
+}
+
+// pkEnrolled
+pub fn pk_enrolled(c: Config) -> bool needs { std.sys.Fs } {
+    pk_present(c)
+}
+
+// firmwareKeyWriteMode
+pub fn firmware_key_write_mode(c: Config) -> FirmwareKeyWriteMode needs { std.sys.Fs } {
+    let sm = try { efivar_bool(c.efivars_dir, "SetupMode")? } catch { _ => false }
+    if sm { return FirmwareKeyWriteMode.Setup }
+    // audit mode check
+    let am = try { efivar_bool(c.efivars_dir, "AuditMode")? } catch { _ => false }
+    if am {
+        if !pk_present(c) {
+            let sb = try { efivar_bool(c.efivars_dir, "SecureBoot")? } catch { _ => false }
+            if !sb { return FirmwareKeyWriteMode.Audit }
+        }
+    }
+    FirmwareKeyWriteMode.User
+}
+
+// enrollCA
+pub fn enroll_ca(c: Config, ca_der_path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let mode = firmware_key_write_mode(c)
+    // read ca der
+    let ca_der = try { std.sys.Fs.read(ca_der_path)? } catch { _ => Vec.new() }
+    // check if already enrolled
+    let enrolled = match ca_in_db(c.efivars_dir, ca_der.clone()) { .Ok(b) => b, .Err(_) => false }
+    if enrolled && (mode is FirmwareKeyWriteMode.User || pk_enrolled(c)) {
+        if !(mode is FirmwareKeyWriteMode.User) {
+            let _ = mark_pending_reboot(c)
+        }
+        try { std.sys.Stdio.write_out("Omarchy Secure Boot Root CA is already enrolled in firmware db.")? } catch { _ => {} }
+        return .Ok(())
+    }
+    // backup efi vars
+    try { let _ = backup_efi_vars(c, c.esp_dir)? } catch { _ => {} }
+    // user mode checks
+    if mode is FirmwareKeyWriteMode.User {
+        let pk_path = std.path.join(c.sbctl_keys_dir, "PK/PK.key")
+        let kek_path = std.path.join(c.sbctl_keys_dir, "KEK/KEK.key")
+        if !non_empty_file(pk_path) || !non_empty_file(kek_path) {
+            return .Err("firmware is not in Secure Boot Setup Mode. Enter UEFI firmware settings, clear Secure Boot keys (Setup Mode), and re-run omarchy-boot-secure enable")
+        }
+        if !sbctl_kek_enrolled(c) {
+            return .Err("local sbctl keys are not enrolled in firmware. Enter UEFI firmware settings, clear Secure Boot keys (Setup Mode), and re-run omarchy-boot-secure enable")
+        }
+    }
+    // stage ca der
+    let custom_db_dir = std.path.join(c.sbctl_keys_dir, "custom/db")
+    try { std.sys.Fs.make_dir_all(custom_db_dir)? } catch { _ => {} }
+    let custom_ca_path = std.path.join(custom_db_dir, "omarchy-secure-boot-ca.der")
+    try { atomic_write_file(custom_ca_path, ca_der.clone(), 0o644u32)? } catch { e => return .Err("stage ca failed") }
+    // mode branching
+    if mode is FirmwareKeyWriteMode.Setup || mode is FirmwareKeyWriteMode.Audit {
+        ensure_sbctl_keys(c)?
+        if mode is FirmwareKeyWriteMode.Setup {
+            let _ = mark_pending_reboot(c)
+            let cmd = std.sys.command("sbctl")
+            std.sys.arg(mut cmd, "enroll-keys")
+            std.sys.arg(mut cmd, "--custom")
+            std.sys.arg(mut cmd, custom_ca_path)
+            let out = try { std.sys.Process.run(cmd)? } catch { e => return .Err("sbctl enroll-keys failed") }
+            match out.status { .Code { code } => { if code != 0u8 { return .Err("sbctl enroll-keys failed") } }, _ => return .Err("sbctl enroll-keys failed") }
+        } else {
+            let _ = mark_pending_reboot(c)
+            enroll_ca_in_audit_mode(c)?
+        }
+    } else if mode is FirmwareKeyWriteMode.User {
+        try { std.sys.Stdio.write_out("Existing sbctl keys found in User Mode; appending Omarchy Root CA to db without replacing PK/KEK.")? } catch { _ => {} }
+        let cmd = std.sys.command("sbctl")
+        std.sys.arg(mut cmd, "enroll-keys")
+        std.sys.arg(mut cmd, "--custom")
+        std.sys.arg(mut cmd, "--append")
+        std.sys.arg(mut cmd, "--partial")
+        std.sys.arg(mut cmd, "db")
+        std.sys.arg(mut cmd, "--ignore-immutable")
+        let out = try { std.sys.Process.run(cmd)? } catch { e => return .Err("sbctl enroll-keys --append failed") }
+        match out.status { .Code { code } => { if code != 0u8 { return .Err("sbctl enroll-keys --append failed") } }, _ => return .Err("sbctl enroll-keys --append failed") }
+    }
+    .Ok(())
+}
+
+// sbctlKEKEnrolled
+pub fn sbctl_kek_enrolled(c: Config) -> bool needs { std.sys.Fs } {
+    // check if KEK file exists in sbctl keys dir
+    non_empty_file(std.path.join(c.sbctl_keys_dir, "KEK/KEK.der"))
+}
+
+// ensureSBCTLKeys
+pub fn ensure_sbctl_keys(c: Config) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if sbctl_kek_enrolled(c) { return .Ok(()) }
+    let cmd = std.sys.command("sbctl")
+    std.sys.arg(mut cmd, "create-keys")
+    let out = try { std.sys.Process.run(cmd)? } catch { e => return .Err("sbctl create-keys failed") }
+    match out.status { .Code { code } => { if code != 0u8 { return .Err("sbctl create-keys failed") } }, _ => return .Err("sbctl create-keys failed") }
+    .Ok(())
+}
+
+// enrollCAInAuditMode
+pub fn enroll_ca_in_audit_mode(c: Config) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    ensure_sbctl_keys(c)?
+    enroll_ca(c, c.ca_der)?
+    .Ok(())
+}
+
+// sbctlEnrollArgs
+pub fn sbctl_enroll_args(c: Config) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push("enroll-keys".clone())
+    args
+}
+
+// removePendingRebootUnlessPKEnrolled
+pub fn remove_pending_reboot_unless_pk_enrolled(c: Config) -> Result<(), str> needs { std.sys.Fs } {
+    if pk_enrolled(c) {
+        let marker = std.path.join(c.store_dir, ".secure-boot-pending-reboot")
+        try { std.sys.Fs.remove(marker)? } catch { _ => {} }
+    }
+    .Ok(())
+}
+
+// clearEFIVarImmutable: clear FS_IMMUTABLE_FL via chattr (Blood lacks generic ioctl).
+// Best-effort: failures (e.g. unsupported filesystem) are ignored.
+// writeEFIAuth: writes EFI auth file.
+pub fn write_efi_auth(c: Config, path: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    // clear immutable first
+    let _ = clear_efi_var_immutable(c, path)
+    // build buffer with 4-byte attributes prefix (0x27 = NON_VOLATILE|BOOTSERVICE_ACCESS|RUNTIME_ACCESS|TIME_BASED_AUTH)
+    let buf: Vec<u8> = Vec.new()
+    buf.push(0x27u8)
+    buf.push(0x00u8)
+    buf.push(0x00u8)
+    buf.push(0x00u8)
+    for b in data { buf.push(b) }
+    atomic_write_file(path, buf, 0o644u32)?
+    // restore immutable
+    let cmd = std.sys.command("chattr")
+    std.sys.arg(mut cmd, "+i")
+    std.sys.arg(mut cmd, path)
+    try { let _ = std.sys.Process.run(cmd)? } catch { _ => {} }
+    .Ok(())
+}
+
+// loadSBCTLConfig: reads sbctl.conf as key=value (best-effort).
+pub fn load_sbctl_config(c: Config) -> str needs { std.sys.Fs } {
+    read_trimmed(c.sbctl_conf)
+}
+
+// resolveSBCTLKEKCertPath
+pub fn resolve_sbctl_kek_cert_path(c: Config) -> str needs { std.sys.Fs } {
+    let p = std.path.join(c.sbctl_keys_dir, "KEK/KEK.pem")
+    if non_empty_file(p) { p } else { "" }
+}
+
+// resolveSBCTLPaths
+pub fn resolve_sbctl_paths(c: Config) -> (str, str) needs { std.sys.Fs } {
+    (c.sbctl_keys_dir.clone(), c.sbctl_conf.clone())
+}
+
+// fallbackLoaderIsOurs
+pub fn fallback_loader_is_ours(c: Config, esp: str) -> bool needs { std.sys.Fs } {
+    let loader = std.path.join(esp, "EFI/BOOT/BOOTX64.EFI")
+    non_empty_file(loader)
+}
+
+// sbctlTrackedOmarchyPaths
+pub fn sbctl_tracked_omarchy_paths(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = Vec.new()
+    let (_, files_json) = resolve_sbctl_paths(c)
+    let data = try { std.sys.Fs.read(files_json)? } catch { _ => return paths }
+    if data.len() == 0 { return paths }
+    let text = try { std.text.from_utf8(data)? } catch { _ => return paths }
+    if std.text.trim(text) == "" { return paths }
+    let parsed = try { std.json.decode<std.Map<str, SbctlFileEntry>>(text)? } catch { _ => return paths }
+    let ns = match read_namespace(c) { .Ok(v) => v, .Err(_) => "" }
+    let ns_prefix = if ns != "" { "omarchy-${ns}" } else { "" }
+    let images_dir = std.path.join(c.store_dir, "images")
+    let mod_dir = c.modules_dir
+    for (key, entry) in parsed.entries() {
+        let out = if entry.output_file != "" { entry.output_file.clone() } else if entry.file != "" { entry.file.clone() } else { key.clone() }
+        let matched = false
+        // namespace prefix check
+        if ns_prefix != "" && out.contains(ns_prefix) { matched = true }
+        // esp loader check
+        if !matched {
+            let lower = std.text.ascii_lower_str(out.clone())
+            if lower.contains("systemd-boot") && lower.contains(".efi") { matched = true }
+        }
+        // vmlinuz in images or modules
+        if !matched {
+            let base = try { std.path.file_name(out)? } catch { _ => "" }
+            if base == "vmlinuz" || base == "vmlinuz.efi.signed" {
+                let parent = try { std.path.parent(out)? } catch { _ => "" }
+                let grand = try { std.path.parent(parent)? } catch { _ => "" }
+                if grand == images_dir || grand == mod_dir { matched = true }
+            }
+        }
+        if matched { paths.push(key.clone()) }
+    }
+    paths
+}
+
+// untrackSBCTLPaths
+pub fn untrack_sbctl_paths(c: Config) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let paths = sbctl_tracked_omarchy_paths(c)
+    for key in paths {
+        let cmd = std.sys.command("sbctl")
+        std.sys.arg(mut cmd, "remove-file")
+        std.sys.arg(mut cmd, key)
+        let out = try { std.sys.Process.run(cmd)? } catch { e => return .Err("sbctl remove-file failed") }
+        match out.status { .Code { code } => { if code != 0u8 { return .Err("sbctl remove-file failed") } }, _ => return .Err("sbctl remove-file failed") }
+    }
+    .Ok(())
+}
+
+// isManagedGuardContent
+pub fn is_managed_guard_content(content: str) -> bool {
+    content.contains("omarchy-boot-secure") || content.contains("sbctl-post-guard")
+}
+
+// shellQuote
+pub fn shell_quote(s: str) -> str {
+    if s.contains(" ") || s.contains("'") || s.contains("\"") {
+        "'${s}'"
+    } else {
+        s.clone()
+    }
+}
+
+// checkSBCTLPostGuardWritable
+pub fn check_sbctl_post_guard_writable(c: Config) -> bool needs { std.sys.Fs } {
+    non_empty_file(c.usr_sbctl_post)
+}
+
+
+// isSBCTLPostGuarded
+pub fn is_sbctl_post_guarded(c: Config) -> bool needs { std.sys.Fs } {
+    let data = read_trimmed(c.usr_sbctl_post)
+    is_managed_guard_content(data)
+}
+
+// formatCmdErr
+pub fn format_cmd_err(cmd: str, code: i32, stderr: str) -> str {
+    "${cmd} failed (exit ${code}): ${stderr}"
+}
+
+// clearEFIVarImmutable: clear FS_IMMUTABLE_FL via chattr (Blood's ioctl takes SockValue;
+// FS_IOC_GETFLAGS/SETFLAGS need a raw int* pointer, which Blood cannot express directly).
+pub fn clear_efi_var_immutable(c: Config, path: str) -> Result<(), str> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("chattr")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, path)
+    try { let _ = std.sys.Process.run(cmd)? } catch { _ => {} }
+    .Ok(())
+}
+pub fn install_sbctl_post_guard(c: Config) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    try { std.sys.Fs.make_dir_all(c.initcpio_post_dir)? } catch { _ => {} }
+    let qca = shell_quote(c.ca_pem)
+    let qusr = shell_quote(c.usr_sbctl_post)
+    let script = "#!/usr/bin/bash\n# omarchy-boot-secure managed sbctl post hook\nKERNEL_FILE=\"$$1\"\nUKI_FILE=\"$$3\"\nIMAGE_FILE=\"$$KERNEL_FILE\"\nif [[ -n $${KERNELDESTINATION:-} && -f $${KERNELDESTINATION:-} ]]; then\n  IMAGE_FILE=\"$$KERNELDESTINATION\"\nfi\nif [[ -n $$UKI_FILE ]]; then\n  IMAGE_FILE=\"$$UKI_FILE\"\nfi\nif [[ -n $$IMAGE_FILE && -s $$IMAGE_FILE && -r ${qca} ]] && sbverify --cert ${qca} \"$$IMAGE_FILE\" >/dev/null 2>&1; then\n  exit 0\nfi\nif [[ -x ${qusr} ]]; then\n  exec ${qusr} \"$$@\"\nfi\n"
+    let guard = std.path.join(c.initcpio_post_dir, "sbctl")
+    try { atomic_write_file(guard, std.bytes.of_str(script), 0o755u32)? } catch { e => return .Err("write failed") }
+    try { sync_dir(c.initcpio_post_dir)? } catch { _ => {} }
+    .Ok(())
+}

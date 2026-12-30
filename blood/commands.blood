@@ -1,0 +1,418 @@
+namespace omarchy_boot_secure
+
+priv fn dirname(p: str) -> str {
+    let i = p.len()
+    while i > 0 {
+        if p.byte(i - 1) == 47u8 { break }
+        i = i - 1
+    }
+    if i == 0 { "" } else { p[0..i-1].clone() }
+}
+
+pub fn cmd_enable(c: Config, yes: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Clock, std.sys.Env } {
+    if require_root(c, "enable") is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    // acquire lock (best-effort)
+    try { std.sys.Fs.make_dir_all(c.store_dir)? } catch { _ => {} }
+    let lock_path = std.path.join(c.store_dir, ".secure-boot.lock")
+    let lock_fd = try { std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreate)? } catch { _ => return 1 }
+    defer try { std.sys.Fs.close(move lock_fd)? } catch { _ => {} }
+    try { std.sys.Fs.lock(lock_fd, std.os.FlockMode.Exclusive)? } catch { _ => {} }
+    // already enabled?
+    if !yes && state_get(c, "secure_boot") == "enabled" {
+        let ca = try { Option.Some(verify_ca(c.ca_der, c.ca_pem, c.expected_ca_sha256)?) } catch { _ => .None }
+        match ca {
+            .Some(vca) => {
+                let enrolled = try { ca_in_db(c.efivars_dir, vca.der)? } catch { _ => false }
+                let sb = try { efivar_bool(c.efivars_dir, "SecureBoot")? } catch { _ => false }
+                let sm = try { efivar_bool(c.efivars_dir, "SetupMode")? } catch { _ => false }
+                if sb && !sm && enrolled && pk_enrolled(c) {
+                    std.sys.Stdio.eprintln("Omarchy Secure Boot is already enabled. Run 'sudo omarchy-boot-secure status' to check posture.")
+                    return 0
+                }
+            },
+            .None => {},
+        }
+    }
+    // preflight
+    let vca = match check_preflight(c) { .Ok(v) => v, .Err(e) => { std.sys.Stdio.eprintln(e); return 1 } }
+    let ca_der_path = c.ca_der.clone()
+    // secure-check
+    let scmd = std.sys.command("omarchy-boot-sync")
+    std.sys.arg(mut scmd, "secure-check")
+    let sout = try { std.sys.Process.run(scmd)? } catch { _ => return 1 }
+    if sout.status != (.Code { code: 0u8 }) {
+        std.sys.Stdio.eprintln("boot store or ESP is not ready for Secure Boot: ${format_cmd_err("omarchy-boot-sync", 1, sout.stderr)}")
+        return 1
+    }
+    // confirm prompt
+    if !yes {
+        let win = has_windows_boot_manager(c)
+        if win {
+            std.sys.Stdio.eprintln("WARNING: Windows Boot Manager detected on ${esp_dir(c)}")
+            std.sys.Stdio.eprintln("If BitLocker is enabled, save your recovery key and suspend BitLocker in Windows before enrolling keys:")
+            std.sys.Stdio.eprintln("  manage-bde -protectors -disable C: -RebootCount 0")
+        }
+        std.sys.Stdio.eprintln("Before enabling Omarchy Secure Boot:")
+        std.sys.Stdio.eprintln("  - Hibernation stops working under lockdown=integrity.")
+        std.sys.Stdio.eprintln("  - Existing snapshots taken before Secure Boot are unsigned and cannot boot while Secure Boot is on.")
+        let ok = try { match confirm_prompt(c, "Enroll Omarchy Secure Boot Root CA and switch boot entries?")? { .Ok(b) => b, .Err(_) => false } } catch { _ => false }
+        if !ok {
+            std.sys.Stdio.eprintln("Aborted.")
+            return 0
+        }
+    }
+    // lock file (best-effort)
+    let lock_path = std.path.join(c.store_dir, ".secure-boot.lock")
+    try { std.sys.Fs.make_dir_all(c.store_dir)? } catch { _ => {} }
+    // mode
+    let mode = firmware_key_write_mode(c)
+    // apply based on mode
+    if mode is FirmwareKeyWriteMode.User {
+        // enroll CA first
+        if enroll_ca(c, ca_der_path) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+        if untrack_sbctl_paths(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+        let _ = install_sbctl_post_guard(c)
+        // secure-enable
+        let ecmd = std.sys.command("omarchy-boot-sync")
+        std.sys.arg(mut ecmd, "secure-enable")
+        let eout = try { std.sys.Process.run(ecmd)? } catch { _ => return 1 }
+        if eout.status != (.Code { code: 0u8 }) {
+            std.sys.Stdio.eprintln("failed to activate Secure Boot entries: ${format_cmd_err("omarchy-boot-sync", 1, eout.stderr)}")
+            return 1
+        }
+    } else {
+        if untrack_sbctl_paths(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+        let _ = install_sbctl_post_guard(c)
+        let ecmd = std.sys.command("omarchy-boot-sync")
+        std.sys.arg(mut ecmd, "secure-enable")
+        let eout = try { std.sys.Process.run(ecmd)? } catch { _ => return 1 }
+        if eout.status != (.Code { code: 0u8 }) {
+            std.sys.Stdio.eprintln("failed to publish Secure Boot entries (firmware keys were not modified): ${format_cmd_err("omarchy-boot-sync", 1, eout.stderr)}")
+            return 1
+        }
+        if enroll_ca(c, ca_der_path) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    }
+    let _ = mark_pending_reboot(c)
+    std.sys.Stdio.eprintln("Omarchy Secure Boot is configured. Reboot and verify with: sudo omarchy-boot-secure status")
+    std.sys.Stdio.eprintln("Note: do not sign Omarchy's kernel or systemd-boot with sbctl; they are already signed by Omarchy.")
+    0
+}
+
+pub fn cmd_disable(c: Config, yes: bool, force: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Clock, std.sys.Env } {
+    // acquire lock (best-effort)
+    try { std.sys.Fs.make_dir_all(c.store_dir)? } catch { _ => {} }
+    let lock_path = std.path.join(c.store_dir, ".secure-boot.lock")
+    let lock_fd = try { std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreate)? } catch { _ => return 1 }
+    defer try { std.sys.Fs.close(move lock_fd)? } catch { _ => {} }
+    try { std.sys.Fs.lock(lock_fd, std.os.FlockMode.Exclusive)? } catch { _ => {} }
+    if require_root(c, "disable") is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    // firmware off check (unless force)
+    if !force {
+        let sb = try { efivar_bool(c.efivars_dir, "SecureBoot")? } catch { _ => return 1 }
+        if sb {
+            std.sys.Stdio.eprintln("secure boot is still enabled in UEFI firmware. Turn Secure Boot off in firmware settings, boot Omarchy, and then run omarchy-boot-secure disable (or pass --force if your UKIs are signed)")
+            return 1
+        }
+        if check_pending_reboot(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    }
+    if !yes {
+        let ok = try { match confirm_prompt(c, "Disable Omarchy Secure Boot entries and remove Secure Boot kernel switches?")? { .Ok(b) => b, .Err(_) => false } } catch { _ => false }
+        if !ok { std.sys.Stdio.eprintln("Aborted."); return 0 }
+    }
+    try { std.sys.Fs.make_dir_all(c.store_dir)? } catch { _ => {} }
+    // secure-disable
+    let dcmd = std.sys.command("omarchy-boot-sync")
+    std.sys.arg(mut dcmd, "secure-disable")
+    let dout = try { std.sys.Process.run(dcmd)? } catch { _ => return 1 }
+    if dout.status != (.Code { code: 0u8 }) {
+        std.sys.Stdio.eprintln("failed to restore standard boot entries: ${format_cmd_err("omarchy-boot-sync", 1, dout.stderr)}")
+        return 1
+    }
+    let marker = std.path.join(c.store_dir, ".secure-boot-pending-reboot")
+    try { std.sys.Fs.remove(marker)? } catch { _ => {} }
+    std.sys.Stdio.eprintln("Secure boot disabled.")
+    0
+}
+
+pub fn cmd_guard_sbctl(c: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Clock, std.sys.Env } {
+    if require_root(c, "guard-sbctl") is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    if is_sbctl_post_guarded(c) {
+        std.sys.Stdio.eprintln("sbctl mkinitcpio hook is already guarded.")
+        return 0
+    }
+    if install_sbctl_post_guard(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    std.sys.Stdio.eprintln("Installed ${std.path.join(c.initcpio_post_dir, "sbctl")} to keep sbctl from re-signing Omarchy kernels.")
+    0
+}
+
+pub fn cmd_status(c: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Clock, std.sys.Env } {
+    let failed = false
+    // helper to print check
+    // 1. omarchy config
+    let state_val = state_get(c, "secure_boot")
+    let state_disp = if state_val == "enabled" { "enabled" } else { "off" }
+    if state_val == "enabled" {
+        std.sys.Stdio.eprintln("PASS  omarchy config         secure_boot=${state_disp}")
+    } else {
+        std.sys.Stdio.eprintln("FAIL  omarchy config         secure_boot=${state_disp}")
+        failed = true
+    }
+    // 2. firmware secure boot
+    let sb_res = efivar_bool(c.efivars_dir, "SecureBoot")
+    let sm_res = efivar_bool(c.efivars_dir, "SetupMode")
+    let sb_ok = match sb_res { .Ok(v) => v, .Err(_) => false }
+    let sm_ok = match sm_res { .Ok(v) => v, .Err(_) => false }
+    let sb_text = match sb_res { .Ok(v) => if v { "1" } else { "0" }, .Err(_) => "missing" }
+    let sm_text = match sm_res { .Ok(v) => if v { "1" } else { "0" }, .Err(_) => "missing" }
+    if sb_res is .Ok(_) && sm_res is .Ok(_) && sb_ok && !sm_ok {
+        std.sys.Stdio.eprintln("PASS  firmware secure boot   SecureBoot=${sb_text} SetupMode=${sm_text}")
+    } else {
+        std.sys.Stdio.eprintln("FAIL  firmware secure boot   SecureBoot=${sb_text} SetupMode=${sm_text}")
+        failed = true
+    }
+    // 3. omarchy CA in db
+    let ca_res = try { Option.Some(verify_ca(c.ca_der, c.ca_pem, c.expected_ca_sha256)?) } catch { _ => .None }
+    match ca_res {
+        .Some(vca) => {
+            let enrolled = try { ca_in_db(c.efivars_dir, vca.der)? } catch { _ => false }
+            if enrolled {
+                std.sys.Stdio.eprintln("PASS  omarchy CA in db      SHA-256 ${vca.sha256_hex[0..16]}...")
+            } else {
+                std.sys.Stdio.eprintln("FAIL  omarchy CA in db      not enrolled")
+                failed = true
+            }
+        },
+        .None => {
+            std.sys.Stdio.eprintln("FAIL  omarchy CA in db      CA verification failed")
+            failed = true
+        },
+    }
+    // 4. TPM 2.0
+    let tpm_ver = read_trimmed(std.path.join(std.path.join(c.sys_dir, "class/tpm/tpm0"), "tpm_version_major"))
+    let tpm_ver_disp = if tpm_ver == "" { "none" } else { tpm_ver }
+    let tpm_dev_ok = try { let _ = std.sys.Fs.stat(std.path.join(c.dev_dir, "tpmrm0"))?; true } catch { _ => false }
+    let tpm_bank = tpm_pcr_bank(c)
+    let tpm_detail = "version=${tpm_ver_disp}"
+    if tpm_dev_ok && tpm_ver == "2" {
+        if tpm_bank == "sha1" { }
+    }
+    if tpm_dev_ok && tpm_ver == "2" && tpm_bank != "" {
+        std.sys.Stdio.eprintln("PASS  TPM 2.0              ${tpm_detail}")
+    } else {
+        std.sys.Stdio.eprintln("FAIL  TPM 2.0              ${tpm_detail}")
+        failed = true
+    }
+    // 5. PCR 7 authority
+    match ca_res {
+        .Some(vca) => {
+            let pcr = check_pcr7_authority(c, vca.der)
+            if pcr.0 {
+                std.sys.Stdio.eprintln("PASS  PCR 7 authority      ${pcr.1}")
+            } else {
+                std.sys.Stdio.eprintln("FAIL  PCR 7 authority      ${pcr.1}")
+                failed = true
+            }
+        },
+        .None => {
+            std.sys.Stdio.eprintln("FAIL  PCR 7 authority      CA verification failed")
+            failed = true
+        },
+    }
+    // 6. IOMMU
+    let cmdline = read_trimmed(c.proc_cmdline)
+    let tokens = split_kernel_cmdline(cmdline)
+    let groups_dir = std.path.join(c.sys_dir, "kernel/iommu_groups")
+    let entries = try { std.sys.Fs.list(groups_dir)? } catch { _ => Vec.new() }
+    let iommu_cnt: u64 = 0
+    let dma_cnt: u64 = 0
+    let identity_cnt: u64 = 0
+    let other_cnt: u64 = 0
+    for e in entries {
+        iommu_cnt = iommu_cnt + 1
+        let typ = read_trimmed(std.path.join(std.path.join(groups_dir, e.name.clone()), "type"))
+        if typ == "DMA" || typ == "DMA-FQ" { dma_cnt = dma_cnt + 1 }
+        else if typ == "identity" { identity_cnt = identity_cnt + 1 }
+        else { other_cnt = other_cnt + 1 }
+    }
+    let pt_off = iommu_passthrough_off(tokens)
+    let iommu_detail = "${dma_cnt}/${iommu_cnt} DMA groups"
+    if iommu_cnt > 0 && dma_cnt > 0 && other_cnt == 0 && pt_off {
+        std.sys.Stdio.eprintln("PASS  IOMMU                ${iommu_detail}")
+    } else {
+        std.sys.Stdio.eprintln("FAIL  IOMMU                ${iommu_detail}")
+        failed = true
+    }
+    // 7. lockdown
+    let lockdown_val = read_trimmed(std.path.join(c.sys_dir, "kernel/security/lockdown"))
+    let lockdown_mode = if lockdown_val.contains("[confidentiality]") { "confidentiality" } else if lockdown_val.contains("[integrity]") { "integrity" } else { "off" }
+    let lockdown_ok = if lockdown_val.contains("[confidentiality]") {
+        tokens.contains("lockdown=confidentiality") || tokens.contains("lockdown=integrity")
+    } else if lockdown_val.contains("[integrity]") {
+        tokens.contains("lockdown=integrity")
+    } else { false }
+    if lockdown_ok {
+        std.sys.Stdio.eprintln("PASS  lockdown             ${lockdown_mode}")
+    } else {
+        std.sys.Stdio.eprintln("FAIL  lockdown             ${lockdown_mode}")
+        failed = true
+    }
+    // 8. kexec disabled
+    let kexec_val = read_trimmed(c.proc_kexec)
+    let kexec_disp = if kexec_val == "" { "0" } else { kexec_val }
+    let kexec_cmdline = kexec_cmdline_disabled(tokens)
+    let kexec_detail = "sysctl=${kexec_disp}"
+    if kexec_disp == "1" && kexec_cmdline {
+        std.sys.Stdio.eprintln("PASS  kexec disabled       ${kexec_detail}")
+    } else {
+        std.sys.Stdio.eprintln("FAIL  kexec disabled       ${kexec_detail}")
+        failed = true
+    }
+    // 9. BPF LSM + BTF
+    let lsm_val = read_trimmed(std.path.join(c.sys_dir, "kernel/security/lsm"))
+    let lsm_disp = if lsm_val == "" { "none" } else { lsm_val }
+    let has_bpf = lsm_val.split(",").contains("bpf")
+    let btf_ok = non_empty_file(std.path.join(c.sys_dir, "kernel/btf/vmlinux"))
+    if has_bpf && btf_ok {
+        std.sys.Stdio.eprintln("PASS  BPF LSM + BTF        ${lsm_disp}")
+    } else {
+        std.sys.Stdio.eprintln("FAIL  BPF LSM + BTF        ${lsm_disp}")
+        failed = true
+    }
+    // 10. running kernel
+    let kver = default_kernel_release()
+    let running_ok = if kver != "" {
+        let vmlinuz = signed_kernel_in_dir(c, std.path.join(c.modules_dir, kver))
+        if vmlinuz != "" {
+            let sig = check_efi_signature(c, vmlinuz)
+            match sig {
+                .Ok(r) => !r.extra_sig && r.verified,
+                .Err(_) => false,
+            }
+        } else { false }
+    } else { false }
+    if running_ok {
+        std.sys.Stdio.eprintln("PASS  running kernel       ${kver}")
+    } else {
+        std.sys.Stdio.eprintln("FAIL  running kernel       ${kver}")
+        failed = true
+    }
+    // 11. unsigned modules
+    let taint_str = read_trimmed(c.proc_tainted)
+    let taint: u64 = try { taint_str.parse_u64()? } catch { _ => 8192 }
+    let taint_ok = taint_str != "" && (taint & 8192) == 0
+    if taint_ok {
+        std.sys.Stdio.eprintln("PASS  unsigned modules     tainted=${taint}")
+    } else {
+        std.sys.Stdio.eprintln("FAIL  unsigned modules     tainted=${taint}")
+        failed = true
+    }
+    // 12. ESP loader
+    let bp = boot_partitions(c)
+    match bp {
+        .Ok((esp, _boot)) => {
+            let suffix = if c.arch is Arch.X86_64 { "x64" } else if c.arch is Arch.AArch64 { "aa64" } else { "" }
+            let esp_loader = std.path.join(std.path.join(esp, "EFI/systemd"), "systemd-boot${suffix}.efi")
+            let loader_ok = if suffix != "" {
+                let feq = files_equal(c.signed_loader, esp_loader)
+                if feq {
+                    let sig = check_efi_signature(c, esp_loader)
+                    match sig { .Ok(r) => !r.extra_sig && r.verified, .Err(_) => false }
+                } else { false }
+            } else { false }
+            if loader_ok {
+                std.sys.Stdio.eprintln("PASS  ESP loader           ${esp_loader}")
+            } else {
+                std.sys.Stdio.eprintln("FAIL  ESP loader           ${esp_loader}")
+                failed = true
+            }
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("FAIL  ESP loader           ${e}")
+            failed = true
+        },
+    }
+    // 13. ESP/XBOOTLDR kernel + Type 1 entry
+    let ns_res = read_namespace(c)
+    let stored_vmlinuz = stored_preferred_vmlinuz(c)
+    match bp {
+        .Ok((esp, boot)) => {
+            match ns_res {
+                .Ok(ns) => {
+                    if stored_vmlinuz == "" {
+                        std.sys.Stdio.eprintln("FAIL  ESP kernel           no stored preferred boot image")
+                        failed = true
+                    } else {
+                        let live_id = basename(dirname(stored_vmlinuz))
+                        let boot_img_dir = std.path.join(boot, "omarchy-${ns}/${live_id}")
+                        let boot_kernel = std.path.join(boot_img_dir, "vmlinuz")
+                        let boot_initrd = std.path.join(boot_img_dir, "initramfs.img")
+                        let boot_conf = std.path.join(std.path.join(boot, "loader/entries"), "omarchy-${ns}-${live_id}.conf")
+                        let feq = files_equal(stored_vmlinuz, boot_kernel)
+                        let initrd_ok = non_empty_file(boot_initrd)
+                        let conf_ok = valid_type1_conf(boot, boot_conf, ns, live_id)
+                        let kernel_ok = if feq && initrd_ok && conf_ok {
+                            let sig = check_efi_signature(c, boot_kernel)
+                            match sig { .Ok(r) => !r.extra_sig && r.verified, .Err(_) => false }
+                        } else { false }
+                        if kernel_ok {
+                            std.sys.Stdio.eprintln("PASS  ESP kernel           ${boot_kernel}")
+                        } else {
+                            std.sys.Stdio.eprintln("FAIL  ESP kernel           ${boot_kernel}")
+                            failed = true
+                        }
+                    }
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("FAIL  ESP kernel           ${e}")
+                    failed = true
+                },
+            }
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("FAIL  ESP kernel           ${e}")
+            failed = true
+        },
+    }
+    // 14. sbctl tracking
+    let tracked = sbctl_tracked_omarchy_paths(c)
+    if tracked.len() == 0 {
+        std.sys.Stdio.eprintln("PASS  sbctl tracking       none of Omarchy's Secure Boot binaries are tracked by sbctl")
+    } else {
+        std.sys.Stdio.eprintln("FAIL  sbctl tracking       tracked by sbctl: ${std.text.join(tracked, ",")}")
+        failed = true
+    }
+    // 15. mkinitcpio sbctl hook
+    let usr_sbctl = c.usr_sbctl_post.clone()
+    let usr_exists = try { let _ = std.sys.Fs.stat(usr_sbctl)?; true } catch { _ => false }
+    if !usr_exists {
+        std.sys.Stdio.eprintln("PASS  mkinitcpio sbctl hook not installed")
+    } else {
+        if is_sbctl_post_guarded(c) {
+            let guard = std.path.join(c.initcpio_post_dir, "sbctl")
+            std.sys.Stdio.eprintln("PASS  mkinitcpio sbctl hook guarded (${guard} skips Omarchy-signed kernels)")
+        } else {
+            let w = check_sbctl_post_guard_writable(c)
+            if w {
+                std.sys.Stdio.eprintln("FAIL  mkinitcpio sbctl hook unguarded (${usr_sbctl} would re-sign kernels on rebuild; run omarchy-boot-secure guard-sbctl)")
+                failed = true
+            } else {
+                std.sys.Stdio.eprintln("FAIL  mkinitcpio sbctl hook unguarded (not writable)")
+                failed = true
+            }
+        }
+    }
+    if failed { 1 } else { 0 }
+}
+
+pub fn cmd_check(c: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Clock, std.sys.Env } {
+    if check_hardware(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    if check_preflight(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    std.sys.Stdio.eprintln("preflight ok")
+    0
+}
+
+pub fn cmd_check_hardware(c: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Clock, std.sys.Env } {
+    if check_hardware(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    std.sys.Stdio.eprintln("hardware ok")
+    0
+}

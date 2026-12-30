@@ -1,0 +1,141 @@
+namespace omarchy_boot_secure
+
+pub struct VerifiedCA { der: Vec<u8>, sha256_hex: str }
+
+priv fn find_bytes(hay: [u8], needle: str, from: u64) -> Option<u64> {
+    let n = needle.len()
+    if n == 0 || hay.len() < n || from > hay.len() - n { return .None }
+    let last = hay.len() - n
+    let i = from
+    while i <= last {
+        let ok = true
+        let j = 0
+        while j < n {
+            if hay[i + j] != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn bytes_contains(hay: [u8], needle: str) -> bool {
+    find_bytes(hay, needle, 0).is_some()
+}
+
+// Read a DER length-prefixed TLV: (tag, content offset, content length).
+pub fn der_read_tlv(data: [u8], off: u64) -> Option<(u8, u64, u64)> {
+    if off + 2 > data.len() { return .None }
+    let tag = data[off]
+    let l0 = data[off + 1]
+    if l0 < 0x80 {
+        let len = l0.to_u64()
+        if len > data.len() - off - 2 { return .None }
+        return .Some((tag, off + 2, len))
+    }
+    if l0 == 0x80 { return .None }
+    let n = (l0 & 0x7f).to_u64()
+    if n == 0 || n > 4 { return .None }
+    if off + 2 + n > data.len() { return .None }
+    let acc: u64 = 0
+    for i in 0..n {
+        acc = (acc << 8) | data[off + 2 + i].to_u64()
+    }
+    let hdr = 2 + n
+    if acc > data.len() - off - hdr { return .None }
+    .Some((tag, off + hdr, acc))
+}
+
+// Structural check of an X.509 DER certificate:
+// Certificate ::= SEQUENCE { tbsCertificate SEQUENCE, signatureAlgorithm SEQUENCE, signatureValue BIT STRING }.
+// This is a shape check, not a cryptographic path validation.
+pub fn is_x509_der(der: [u8]) -> bool {
+    let outer = match der_read_tlv(der, 0) { .Some(v) => v, .None => return false }
+    if outer.0 != 0x30 { return false }
+    if outer.1 + outer.2 != der.len() { return false }
+
+    let tbs = match der_read_tlv(der, outer.1) { .Some(v) => v, .None => return false }
+    if tbs.0 != 0x30 || tbs.2 == 0 { return false }
+    let alg = match der_read_tlv(der, tbs.1 + tbs.2) { .Some(v) => v, .None => return false }
+    if alg.0 != 0x30 || alg.2 == 0 { return false }
+    let sig = match der_read_tlv(der, alg.1 + alg.2) { .Some(v) => v, .None => return false }
+    if sig.0 != 0x03 { return false }
+    sig.1 + sig.2 == outer.1 + outer.2
+}
+
+// Decode one CERTIFICATE PEM block. Extra PEM blocks, private keys, and
+// malformed base64 fail closed.
+pub fn decode_pem_cert(pem: [u8]) -> Vec<u8> fails { BootError } {
+    if bytes_contains(pem, "PRIVATE KEY") {
+        fail BootError.Bad { message: "root CA PEM contains a private key" }
+    }
+    let begin = "-----BEGIN CERTIFICATE-----"
+    let end = "-----END CERTIFICATE-----"
+    let start = match find_bytes(pem, begin, 0) {
+        .Some(v) => v,
+        .None => fail BootError.Bad { message: "root CA PEM is not a valid CERTIFICATE block" },
+    }
+    let first_begin = match find_bytes(pem, "-----BEGIN ", 0) {
+        .Some(v) => v,
+        .None => 0,
+    }
+    if first_begin != start {
+        fail BootError.Bad { message: "root CA PEM is not a valid CERTIFICATE block" }
+    }
+    let body_start = start + begin.len()
+    let stop = match find_bytes(pem, end, body_start) {
+        .Some(v) => v,
+        .None => fail BootError.Bad { message: "root CA PEM is not a valid CERTIFICATE block" },
+    }
+    let end_after = stop + end.len()
+    if find_bytes(pem, "-----BEGIN ", end_after).is_some() {
+        fail BootError.Bad { message: "root CA PEM contains unexpected extra PEM blocks" }
+    }
+    let clean = Vec.new<u8>()
+    for i in body_start..stop {
+        let c = pem[i]
+        if c != 10 && c != 13 && c != 32 && c != 9 { clean.push(c) }
+    }
+    try {
+        std.enc.base64_decode_vec(clean, .Standard)?
+    } catch {
+        std.Malformed { .. } => fail BootError.Bad { message: "root CA PEM is not a valid CERTIFICATE block" },
+    }
+}
+
+priv fn read_ca_file(path: str, what: str) -> Vec<u8> needs { std.sys.Fs } fails { BootError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail BootError.Bad { message: "$what ($path): cannot read file" },
+    }
+}
+
+// Validate that CA DER and PEM exist, PEM holds no private key and no extra
+// blocks, both decode to the same certificate, and both match the pinned
+// SHA-256 fingerprint (or a valid override).
+pub fn verify_ca(der_path: str, pem_path: str, expected_override: str) -> VerifiedCA needs { std.sys.Fs } fails { BootError } {
+    let expected = expected_ca_sha256(expected_override)?
+    let der = read_ca_file(der_path, "read Root CA DER")?
+    if der.len() == 0 {
+        fail BootError.Bad { message: "root CA DER is empty ($der_path)" }
+    }
+    let pem = read_ca_file(pem_path, "read Root CA PEM")?
+    let block = decode_pem_cert(pem)?
+    if !is_x509_der(block) {
+        fail BootError.Bad { message: "parse Root CA certificate ($pem_path): not a DER certificate" }
+    }
+    let der_hex = std.enc.hex_str(sha256(der))
+    if der_hex != expected {
+        fail BootError.Bad { message: "root CA DER SHA-256 mismatch: got $der_hex, want $expected" }
+    }
+    let pem_hex = std.enc.hex_str(sha256(block))
+    if pem_hex != expected {
+        fail BootError.Bad { message: "root CA PEM SHA-256 mismatch: got $pem_hex, want $expected" }
+    }
+    VerifiedCA { der, sha256_hex: der_hex }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "omarchy_boot_secure"
+    entry: "omarchy_boot_secure.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Tty]
+}

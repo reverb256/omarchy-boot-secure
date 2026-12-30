@@ -1,0 +1,110 @@
+namespace omarchy_boot_secure
+
+// Self-signed test CA generated with OpenSSL (EC P-256, CN=Test Root CA).
+const TEST_DER_HEX: str = "308201643082010aa00302010202147a3f0f59040312ae9aed93f6300311b5dd0a7a55300a06082a8648ce3d04030230173115301306035504030c0c5465737420526f6f742043413020170d3236313233303039313231305a180f32313236313230363039313231305a30173115301306035504030c0c5465737420526f6f742043413059301306072a8648ce3d020106082a8648ce3d0301070342000461341c7b2ab373e5ce0d07e91b1ab6651f50911700cbb6cabe0adf6c6623be0ea0bcf258db8859bd64c22721203cce105042c6174cc15afdf67718e066552e48a3323030301d0603551d0e04160414f9ffa73356163cad1f380d3a7bea0e3f7e225539300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020348003045022100dbf555837c30de263e0b4172829ef09d64d68fa50f4a3a5a0d00a8c3b935172f02206f9b7130927ca267c6e699985d5ebbaf4007602485a2b8924638004411b320f9"
+const TEST_PEM_B64: str = "MIIBZDCCAQqgAwIBAgIUej8PWQQDEq6a7ZP2MAMRtd0KelUwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMVGVzdCBSb290IENBMCAXDTI2MTIzMDA5MTIxMFoYDzIxMjYxMjA2MDkxMjEwWjAXMRUwEwYDVQQDDAxUZXN0IFJvb3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARhNBx7KrNz5c4NB+kbGrZlH1CRFwDLtsq+Ct9sZiO+DqC88ljbiFm9ZMInISA8zhBQQsYXTMFa/fZ3GOBmVS5IozIwMDAdBgNVHQ4EFgQU+f+nM1YWPK0fOA06e+oOP34iVTkwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiEA2/VVg3ww3iY+C0Fygp7wnWTWj6UPSjpaDQCow7k1Fy8CIG+bcTCSfKJnxuaZmF1eu69AB2AkhaK4kkY4AEQRsyD5"
+const TEST_SHA: str = "a2db0ac1f1ff9735418f9475db9260a3010e5a945c2c195f7e67c4389da7abc3"
+
+fn test_pem() -> str {
+    "-----BEGIN CERTIFICATE-----\n${TEST_PEM_B64}\n-----END CERTIFICATE-----\n"
+}
+
+test "verify CA valid fixture" {
+    provide { std.sys.MemFs } {
+        let der = std.enc.hex_decode_vec(TEST_DER_HEX)?
+        assert std.enc.hex_str(sha256(der)) == TEST_SHA
+        assert is_x509_der(der)
+
+        std.sys.Fs.write("/ca.der", der.clone())?
+        std.sys.write_text("/ca.pem", test_pem())?
+
+        let ca = verify_ca("/ca.der", "/ca.pem", TEST_SHA)?
+        assert ca.sha256_hex == TEST_SHA
+        assert bytes_eq(ca.der, der)
+    }
+}
+
+test "verify CA rejects mismatches and malformed PEM" {
+    provide { std.sys.MemFs } {
+        let der = std.enc.hex_decode_vec(TEST_DER_HEX)?
+        std.sys.Fs.write("/ca.der", der)?
+
+        // Wrong expected fingerprint -> DER mismatch.
+        std.sys.write_text("/ca.pem", test_pem())?
+        let zero_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+        assert (try { verify_ca("/ca.der", "/ca.pem", zero_sha)?; true }).is_err()
+
+        // Default pinned fingerprint rejects the test CA.
+        assert (try { verify_ca("/ca.der", "/ca.pem", "")?; true }).is_err()
+
+        // Override must be 64 lowercase hex characters.
+        assert (try { verify_ca("/ca.der", "/ca.pem", "${TEST_SHA} ")?; true }).is_err()
+        let upper = "A2DB0AC1F1FF9735418F9475DB9260A3010E5A945C2C195F7E67C4389DA7ABC3"
+        assert (try { verify_ca("/ca.der", "/ca.pem", upper)?; true }).is_err()
+
+        // PEM contains a private key.
+        let with_key = "${test_pem()}-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+        std.sys.write_text("/ca.pem", with_key)?
+        assert (try { verify_ca("/ca.der", "/ca.pem", TEST_SHA)?; true }).is_err()
+
+        // PEM contains an unexpected extra block.
+        let extra = "${test_pem()}-----BEGIN CERTIFICATE-----\n${TEST_PEM_B64}\n-----END CERTIFICATE-----\n"
+        std.sys.write_text("/ca.pem", extra)?
+        assert (try { verify_ca("/ca.der", "/ca.pem", TEST_SHA)?; true }).is_err()
+
+        // PEM is not base64.
+        std.sys.write_text("/ca.pem", "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n")?
+        assert (try { verify_ca("/ca.der", "/ca.pem", TEST_SHA)?; true }).is_err()
+
+        // PEM decodes, but the DER is not a certificate.
+        std.sys.write_text("/ca.pem", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")?
+        let bogus_sha = "a86a3a71aa1a1e7d87f5b02e8b83fd6f3e18f06dca9d2a6e6b0f5c4c3d2e1f00"
+        assert (try { verify_ca("/ca.der", "/ca.pem", bogus_sha)?; true }).is_err()
+
+        // DER file does not exist.
+        std.sys.write_text("/ca.pem", test_pem())?
+        assert (try { verify_ca("/missing.der", "/ca.pem", TEST_SHA)?; true }).is_err()
+    }
+}
+
+test "efivar bool" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/efivars")?
+        let sb: [u8; 5] = [0x27, 0, 0, 0, 1]
+        std.sys.Fs.write("/efivars/SecureBoot-${EFI_GLOBAL_GUID}", sb.to_vec())?
+        assert efivar_bool("/efivars", "SecureBoot") is .Ok(v) && v == true
+        assert efivar_bool("/efivars", "SetupMode") is .Err(.Missing)
+
+        let sm: [u8; 5] = [0x27, 0, 0, 0, 2]
+        std.sys.Fs.write("/efivars/SetupMode-${EFI_GLOBAL_GUID}", sm.to_vec())?
+        assert efivar_bool("/efivars", "SetupMode") is .Err(.Bad { .. })
+
+        let short: [u8; 4] = [0x27, 0, 0, 0]
+        std.sys.Fs.write("/efivars/Short-${EFI_GLOBAL_GUID}", short.to_vec())?
+        assert efivar_bool("/efivars", "Short") is .Err(.Bad { .. })
+    }
+}
+
+test "ca in db" {
+    provide { std.sys.MemFs } {
+        let ca = std.enc.hex_decode_vec(TEST_DER_HEX)?
+        std.sys.Fs.make_dir_all("/efivars")?
+
+        // No db variable -> not enrolled.
+        assert ca_in_db("/efivars", ca) is .Ok(false)
+
+        let sha_data = Vec.new<u8>()
+        for _ in 0..32 { sha_data.push(0) }
+        let entries = Vec.new<TestESLEntry>()
+        entries.push(TestESLEntry { kind: 0, data: sha_data })
+        entries.push(TestESLEntry { kind: 1, data: ca.clone() })
+        let raw = build_esl_var(entries)
+        std.sys.Fs.write("/efivars/db-${EFI_SEC_DB_GUID}", raw)?
+
+        assert ca_in_db("/efivars", ca) is .Ok(true)
+
+        // A different certificate is not in db.
+        let not_der = std.enc.hex_decode_vec("308201643082010a")?
+        assert ca_in_db("/efivars", not_der) is .Ok(false)
+    }
+}

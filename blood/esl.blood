@@ -1,0 +1,102 @@
+namespace omarchy_boot_secure
+
+pub const EFI_GLOBAL_GUID: str = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+pub const EFI_SEC_DB_GUID: str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+
+// EFI_CERT_X509_GUID = a5c059a1-94e4-4aa7-87b5-ab155c2bf072 in UEFI wire order.
+priv const EFI_CERT_X509_WIRE: [u8; 16] = [
+    0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a,
+    0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72,
+]
+
+// EFI_IMAGE_SECURITY_DATABASE_GUID in UEFI wire order.
+pub const EFI_SEC_DB_GUID_WIRE: [u8; 16] = [
+    0xcb, 0xb2, 0x19, 0xd7, 0x3a, 0x3d, 0x96, 0x45,
+    0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f,
+]
+
+pub fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+pub fn read_u32_le(b: [u8], off: u64) -> u32 {
+    let v: u32 = b[off].to_u32()
+    let v2: u32 = b[off + 1].to_u32() << 8
+    let v3: u32 = b[off + 2].to_u32() << 16
+    let v4: u32 = b[off + 3].to_u32() << 24
+    v | v2 | v3 | v4
+}
+
+pub fn read_u64_le(b: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(b, off).to_u64()
+    let hi = read_u32_le(b, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_eq_fixed(a: [u8], b: [u8; 16]) -> bool {
+    if a.len() != 16 { return false }
+    for i in 0..16 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// Parse UEFI EFI_SIGNATURE_LIST structures from an efivarfs payload
+// (4-byte attribute prefix + concatenated records) and return every X.509 DER
+// certificate entry.
+pub fn parse_esl_certs(raw: [u8]) -> Vec<Vec<u8>> fails { BootError } {
+    if raw.len() < 4 {
+        fail BootError.Bad { message: "efivar signature database too short (${raw.len()} bytes)" }
+    }
+    let total = raw.len() - 4
+    let certs = Vec.new<Vec<u8>>()
+    let off: u64 = 0
+    while off < total {
+        if total - off < 28 {
+            fail BootError.Bad { message: "truncated EFI_SIGNATURE_LIST header at offset $off" }
+        }
+        let p = 4 + off
+        let is_x509 = bytes_eq_fixed(raw[p..p + 16], EFI_CERT_X509_WIRE)
+        let list_size = read_u32_le(raw, p + 16).to_u64()
+        let header_size = read_u32_le(raw, p + 20).to_u64()
+        let sig_size = read_u32_le(raw, p + 24).to_u64()
+
+        if list_size < 28 || off + list_size > total {
+            fail BootError.Bad { message: "invalid EFI_SIGNATURE_LIST size $list_size at offset $off (total $total)" }
+        }
+        if 28 + header_size > list_size {
+            fail BootError.Bad { message: "invalid EFI_SIGNATURE_LIST header size $header_size (list size $list_size) at offset $off" }
+        }
+        if header_size != 0 && is_x509 {
+            fail BootError.Bad { message: "invalid EFI_CERT_X509_GUID header size $header_size at offset $off (want 0)" }
+        }
+
+        let data_start = off + 28 + header_size
+        let data_end = off + list_size
+        let entries_len = data_end - data_start
+        if entries_len > 0 {
+            if sig_size <= 16 || entries_len % sig_size != 0 {
+                fail BootError.Bad { message: "invalid EFI_SIGNATURE_DATA size $sig_size for $entries_len bytes at offset $off" }
+            }
+            if is_x509 {
+                let pos = data_start
+                while pos < data_end {
+                    let s = 4 + pos + 16
+                    let e = 4 + pos + sig_size
+                    certs.push(raw[s..e].to_vec())
+                    pos += sig_size
+                }
+            }
+        }
+        off += list_size
+    }
+    certs
+}
