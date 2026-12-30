@@ -10,29 +10,38 @@ pub enum FirmwareKeyWriteMode {
 // backupEFIVars: creates a backup dir of efivars.
 pub fn backup_efi_vars(c: Config, esp: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let backup_root = std.path.join(c.store_dir, "efivars-backup")
-    std.sys.Fs.make_dir_all(backup_root)?
+    let root_exists = try { std.sys.Fs.exists(backup_root)? } catch { _ => false }
+    if root_exists {
+        std.sys.Fs.make_dir_all(backup_root)?
+    } else {
+        std.sys.Fs.create_dir_mode(backup_root, 0o700u32)?
+    }
     let ts = std.sys.Clock.wall()
     let stamp = ""
     std.time.push_civil(mut stamp, std.time.utc(ts), "%Y%m%dT%H%M%SZ")
     let backup_dir = std.path.join(backup_root, stamp)
-    std.sys.Fs.make_dir_all(backup_dir)?
-    // copy efivars
-    let entries = try { std.sys.Fs.list(c.efivars_dir)? } catch { _ => return .Err("list efivars") }
-    for e in entries {
-        let name = e.name.clone()
-        let src = std.path.join(c.efivars_dir, name)
-        let dst = std.path.join(backup_dir, name)
+    std.sys.Fs.create_dir_mode(backup_dir, 0o700u32)?
+    let global_guid = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    let secdb_guid = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+    let vars = ["PK-${global_guid}", "KEK-${global_guid}", "db-${secdb_guid}", "dbx-${secdb_guid}"]
+    let copied: u64 = 0
+    for v in vars {
+        let src = std.path.join(c.efivars_dir, v)
         let data = try { std.sys.Fs.read(src)? } catch { _ => continue }
-        try { std.sys.Fs.write(dst, data)? } catch { _ => continue }
+        let dst = std.path.join(backup_dir, v)
+        atomic_write_file(dst, data, 0o600u32)?
+        copied = copied + 1
     }
+    sync_dir(backup_dir)?
+    sync_dir(backup_root)?
     .Ok(backup_dir)
 }
 
 // isASUSOrGigabyte
 pub fn is_asus_or_gigabyte(c: Config) -> bool needs { std.sys.Fs } {
-    let vendor = read_trimmed(std.path.join(c.sys_dir, "class/dmi/id/sys_vendor"))
-    let v = std.text.lower(vendor)
-    v.contains("asus") || v.contains("gigabyte")
+    let v1 = std.text.lower(read_trimmed(std.path.join(c.sys_dir, "class/dmi/id/sys_vendor")))
+    let v2 = std.text.lower(read_trimmed(std.path.join(c.sys_dir, "class/dmi/id/board_vendor")))
+    v1.contains("asus") || v1.contains("gigabyte") || v2.contains("asus") || v2.contains("gigabyte")
 }
 
 // hasDefaultEFIVars

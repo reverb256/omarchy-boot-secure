@@ -247,3 +247,16 @@ pub fn parse_tpm2_pcr7_db_authorities(raw: [u8]) -> Vec<Vec<u8>> fails { BootErr
     }
     certs
 }
+
+pub fn check_pcr7_authority(c: Config, ca_der: Vec<u8>) -> (bool, str) needs { std.sys.Fs } {
+    let log_path = std.path.join(std.path.join(std.path.join(c.sys_dir, "kernel"), "security"), "tpm0/binary_bios_measurements")
+    let raw = try { std.sys.Fs.read(log_path)? } catch { _ => return (false, "${log_path} (cannot read)") }
+    let certs = try { parse_tpm2_pcr7_db_authorities(raw)? } catch { _ => return (false, "parse failed") }
+    for cert in certs {
+        if cert == ca_der { return (true, "Omarchy CA verified by firmware") }
+    }
+    if certs.len() == 0 {
+        return (false, "no PCR 7 db authority events; cannot confirm firmware verified boot images")
+    }
+    (false, "${certs.len()} PCR 7 db authority event(s), none matched Omarchy CA")
+}

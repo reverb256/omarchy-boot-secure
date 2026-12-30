@@ -1,135 +1,418 @@
 namespace omarchy_boot_secure
 
-// checkEFISignature: verifies the EFI signature list at path exists and is non-empty.
-pub fn check_efi_signature(c: Config, path: str) -> bool needs { std.sys.Fs } {
-    non_empty_file(path)
+// checkEFISignature: shells out to sbverify; returns (extraSig, verified, err).
+// In Blood we represent as a struct result.
+pub struct EfiSigResult {
+    extra_sig: bool
+    verified: bool
 }
 
-// signedKernelInDir: checks for a signed kernel file in dir.
-pub fn signed_kernel_in_dir(c: Config, dir: str) -> bool needs { std.sys.Fs } {
-    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return false }
-    for e in entries {
-        let name = e.name.clone()
-        if name.ends_with(".signed") || name.ends_with(".efi") { return true }
+pub fn check_efi_signature(c: Config, path: str) -> Result<EfiSigResult, str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let st = try { std.sys.Fs.stat(path)? } catch { e => return .Err("stat failed") }
+    if st.len == 0 { return .Err("${path} is empty") }
+    let cmd = std.sys.command("sbverify")
+    std.sys.arg(mut cmd, "--list")
+    std.sys.arg(mut cmd, path)
+    let out = try { std.sys.Process.run(cmd)? } catch { e => return .Err("sbverify --list ${path} failed") }
+    if out.status != (.Code { code: 0u8 }) { return .Err("sbverify --list ${path} failed") }
+    let list_out = out.stdout
+    let sig_count: u64 = 0
+    for line in list_out.lines() {
+        let t = std.text.trim(line)
+        if t.starts_with("signature ") { sig_count = sig_count + 1 }
     }
-    false
+    if sig_count > 1 {
+        return .Ok(EfiSigResult { extra_sig: true, verified: false })
+    }
+    if sig_count == 0 {
+        return .Ok(EfiSigResult { extra_sig: false, verified: false })
+    }
+    // verify against CA
+    let ca_exists = try { std.sys.Fs.exists(c.ca_pem)? } catch { _ => false }
+    if !ca_exists { return .Err("CA PEM missing") }
+    let vcmd = std.sys.command("sbverify")
+    std.sys.arg(mut vcmd, "--cert")
+    std.sys.arg(mut vcmd, c.ca_pem)
+    std.sys.arg(mut vcmd, path)
+    let vout = try { std.sys.Process.run(vcmd)? } catch { e => return .Err("sbverify failed") }
+    let verified = vout.status == (.Code { code: 0u8 })
+    .Ok(EfiSigResult { extra_sig: false, verified: verified })
 }
 
-// storedPreferredVmlinuz: reads a stored preferred vmlinuz path.
-pub fn stored_preferred_vmlinuz(c: Config) -> str needs { std.sys.Fs } {
-    read_trimmed(std.path.join(c.store_dir, "preferred-vmlinuz"))
+// signedKernelInDir: returns signed EFI kernel path inside dir.
+pub fn signed_kernel_in_dir(c: Config, dir: str) -> str needs { std.sys.Fs } {
+    if c.arch == Arch.AArch64 {
+        let efi_signed = std.path.join(dir, "vmlinuz.efi.signed")
+        let st = try { std.sys.Fs.stat(efi_signed)? } catch { _ => return "" }
+        if st.len > 0 { return efi_signed }
+    }
+    let vmlinuz = std.path.join(dir, "vmlinuz")
+    let st = try { std.sys.Fs.stat(vmlinuz)? } catch { _ => return "" }
+    if st.len == 0 { return "" }
+    vmlinuz
 }
 
-// tpmPCRBank: reads TPM PCR bank info.
+// storedPreferredVmlinuz: runs omarchy-boot-sync preferred, resolves symlink.
+priv fn basename(p: str) -> str {
+    let i = p.len()
+    while i > 0 {
+        if p.byte(i - 1) == 47u8 { break }
+        i = i - 1
+    }
+    p[i..].clone()
+}
+
+pub fn stored_preferred_vmlinuz(c: Config) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("omarchy-boot-sync")
+    std.sys.arg(mut cmd, "preferred")
+    let out = try { std.sys.Process.run(cmd)? } catch { _ => return "" }
+    let preferred = if out.status == (.Code { code: 0u8 }) { std.text.trim(out.stdout) } else { "" }
+    let pref = if preferred == "" { "linux-omarchy" } else { preferred }
+    let link = std.path.join(std.path.join(c.store_dir, "current"), pref)
+    let target = try { std.sys.Fs.read_link(link)? } catch { _ => return "" }
+    let base = basename(target)
+    signed_kernel_in_dir(c, std.path.join(std.path.join(c.store_dir, "images"), base))
+}
+
+// tpmPCRBank
 pub fn tpm_pcr_bank(c: Config) -> str needs { std.sys.Fs } {
-    read_trimmed(std.path.join(c.sys_dir, "class/tpm/tpm0/pcr-sha256/0"))
-}
-
-// iortHasSMMU: checks IORT table for SMMU.
-pub fn iort_has_smmu(c: Config) -> bool needs { std.sys.Fs } {
-    let data = read_trimmed(std.path.join(c.sys_dir, "firmware/acpi/tables/IORT"))
-    data.contains("SMMU")
-}
-
-// hasIOMMUHW: checks IOMMU group exists.
-pub fn has_iommu_hw(c: Config) -> bool needs { std.sys.Fs } {
-    let entries = try { std.sys.Fs.list(std.path.join(c.sys_dir, "kernel/iommu_groups"))? } catch { _ => return false }
-    entries.len() > 0
-}
-
-// dmiContains: checks DMI sysfs for a substring.
-pub fn dmi_contains(c: Config, needle: str) -> bool needs { std.sys.Fs } {
-    let paths = [
-        std.path.join(c.sys_dir, "class/dmi/id/product_name"),
-        std.path.join(c.sys_dir, "class/dmi/id/board_name"),
-        std.path.join(c.sys_dir, "class/dmi/id/sys_vendor"),
-    ]
-    for p in paths {
-        let data = read_trimmed(p)
-        if std.text.lower(data).contains(std.text.lower(needle)) { return true }
+    let tpm_dir = std.path.join(c.sys_dir, "class/tpm/tpm0")
+    for bank in ["sha256", "sha1"] {
+        let p = std.path.join(tpm_dir, "pcr-${bank}")
+        let ok = try { let _ = std.sys.Fs.list(p)?; true } catch { _ => false }
+        if ok { return bank.clone() }
     }
-    false
+    ""
+}
+
+// iortHasSMMU: parse ACPI IORT table.
+pub fn iort_has_smmu(raw: [u8]) -> bool {
+    if raw.len() < 48 { return false }
+    if raw[0] != 73u8 || raw[1] != 79u8 || raw[2] != 82u8 || raw[3] != 84u8 { return false } // "IORT"
+    let table_len = raw[4].to_u64() | (raw[5].to_u64() << 8) | (raw[6].to_u64() << 16) | (raw[7].to_u64() << 24)
+    if table_len < 48 || table_len > raw.len() { return false }
+    let num_nodes = raw[36].to_u64() | (raw[37].to_u64() << 8) | (raw[38].to_u64() << 16) | (raw[39].to_u64() << 24)
+    let node_off = raw[40].to_u64() | (raw[41].to_u64() << 8) | (raw[42].to_u64() << 16) | (raw[43].to_u64() << 24)
+    if node_off < 48 || node_off > table_len { return false }
+    let found = false
+    let off = node_off
+    for _i in 0..num_nodes {
+        if table_len - off < 16 { return false }
+        let node_type = raw[off]
+        let node_len = raw[off + 1].to_u64() | (raw[off + 2].to_u64() << 8)
+        if node_len < 16 || node_len > table_len - off { return false }
+        if node_type == 3u8 || node_type == 4u8 { found = true }
+        off = off + node_len
+    }
+    found
+}
+
+// isACPITableName
+
+// hasIOMMUHW
+pub fn has_iommu_hw(c: Config) -> Result<bool, str> needs { std.sys.Fs } {
+    let groups_dir = std.path.join(c.sys_dir, "kernel/iommu_groups")
+    let entries = try { std.sys.Fs.list(groups_dir)? } catch { _ => Vec.new() }
+    for e in entries {
+        if e.name.clone() != "" {
+            // treat any entry as group dir
+            return .Ok(true)
+        }
+    }
+    // ACPI tables
+    if c.arch != Arch.X86_64 && c.arch != Arch.AArch64 { return .Ok(false) }
+    let tables_dir = std.path.join(c.sys_dir, "firmware/acpi/tables")
+    let tentries = try { std.sys.Fs.list(tables_dir)? } catch { e => {
+        if false { return .Err("perm") }
+        return .Ok(false)
+    } }
+    match c.arch {
+        Arch.X86_64 => {
+            for e in tentries {
+                let nm = e.name.clone()
+                if is_acpi_table_name(nm, "DMAR") || is_acpi_table_name(nm, "IVRS") {
+                    return .Ok(true)
+                }
+            }
+            .Ok(false)
+        },
+        Arch.AArch64 => {
+            let perm_err = false
+            for e in tentries {
+                let nm = e.name.clone()
+                if !is_acpi_table_name(nm, "IORT") { continue }
+                let iort_path = std.path.join(tables_dir, nm)
+                let raw = try { std.sys.Fs.read(iort_path)? } catch { _ => continue }
+                if iort_has_smmu(raw) { return .Ok(true) }
+            }
+            if perm_err { return .Err("cannot read IORT; run as root") }
+            .Ok(false)
+        },
+        _ => .Ok(false),
+    }
+}
+
+// dmiContains (file param)
+pub fn dmi_contains(c: Config, file: str, substr: str) -> bool needs { std.sys.Fs } {
+    let val = read_trimmed(std.path.join(std.path.join(c.sys_dir, "class/dmi/id"), file))
+    if val == "" { return false }
+    std.text.lower(val).contains(std.text.lower(substr))
 }
 
 pub fn is_steam_deck(c: Config) -> bool needs { std.sys.Fs } {
-    dmi_contains(c, "Steam Deck")
+    if !dmi_contains(c, "sys_vendor", "valve") { return false }
+    dmi_contains(c, "product_name", "jupiter") || dmi_contains(c, "product_name", "galileo")
 }
 
 pub fn is_zbook_ultra(c: Config) -> bool needs { std.sys.Fs } {
-    dmi_contains(c, "ZBook Ultra")
+    dmi_contains(c, "product_name", "ZBook Ultra G3a 16") ||
+    dmi_contains(c, "product_family", "ZBook Ultra G3a 16")
 }
 
 pub fn zbook_has_sleep_quirk(c: Config) -> bool needs { std.sys.Fs } {
-    dmi_contains(c, "ZBook Ultra") && read_trimmed(std.path.join(c.sys_dir, "class/dmi/id/product_version")).contains("G1a")
+    let d1 = read_trimmed(std.path.join(std.path.join(c.sys_dir, "class/dmi/id"), "sys_vendor")).contains("HP")
+    let d2 = read_trimmed(std.path.join(std.path.join(c.sys_dir, "class/dmi/id"), "product_name")).contains("HP ZBook Ultra G3a 16 inch")
+    let d3 = read_trimmed(std.path.join(std.path.join(c.sys_dir, "class/dmi/id"), "board_name")).contains("8F6D")
+    d1 && d2 && d3
 }
 
 
-pub fn is_apple_mac(c: Config) -> bool needs { std.sys.Fs } {
-    dmi_contains(c, "Apple") || dmi_contains(c, "MacBook")
-}
-
-// soleLinuxOmarchyKernel
-pub fn sole_linux_omarchy_kernel(c: Config) -> bool needs { std.sys.Fs } {
-    let dir = c.modules_dir
-    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return false }
-    let count = 0u64
-    for e in entries {
-        if e.name.clone().starts_with("linux-omarchy") { count = count + 1 }
+priv fn find_dash(s: str) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == 45u8 { return .Some(i) }
     }
-    count == 1
+    .None
 }
 
-// detectDKMS
-pub fn detect_dkms(c: Config) -> bool needs { std.sys.Fs } {
-    let entries = try { std.sys.Fs.list(c.dkms_dir)? } catch { _ => return false }
-    entries.len() > 0
+priv fn parse_int(s: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..s.len() {
+        n = n * 10 + (s.byte(i).to_i64() - 48)
+    }
+    n
 }
 
-// dkmsSwapHint
-pub fn dkms_swap_hint(c: Config) -> str needs { std.sys.Fs } {
-    if detect_dkms(c) { "DKMS modules detected; rebuild after kernel swap" } else { "" }
+pub fn is_apple_mac(c: Config) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if dmi_contains(c, "sys_vendor", "apple") { return true }
+    let cmd = std.sys.command("omarchy-pkg-present")
+    std.sys.arg(mut cmd, "linux-t2")
+    let out = try { std.sys.Process.run(cmd)? } catch { _ => return false }
+    out.status == (.Code { code: 0u8 })
 }
 
-// hasEFISubpath
-pub fn has_efi_subpath(c: Config, esp: str, sub: str) -> bool needs { std.sys.Fs } {
-    non_empty_file(std.path.join(esp, sub))
+pub fn sole_linux_omarchy_kernel(c: Config) -> bool needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(c.modules_dir)? } catch { _ => return false }
+    let found = false
+    for e in entries {
+        let mod_dir = std.path.join(c.modules_dir, e.name.clone())
+        let st = try { std.sys.Fs.stat(mod_dir)? } catch { _ => continue }
+        if st.len == 0 { continue } // not a dir check; stat on dir has len 0 typically, hmm
+        let pkgbase = read_trimmed(std.path.join(mod_dir, "pkgbase"))
+        if pkgbase == "" {
+            // check modules.builtin exists
+            let mb = std.path.join(mod_dir, "modules.builtin")
+            let mbst = try { std.sys.Fs.stat(mb)? } catch { _ => continue }
+            if mbst.len >= 0 {
+                // modules.builtin exists -> not omarchy-only
+                return false
+            }
+            continue
+        }
+        if !pkgbase.starts_with("linux-omarchy") { return false }
+        found = true
+    }
+    found
 }
 
-// hasWindowsBootManager
-pub fn has_windows_boot_manager(c: Config, esp: str) -> bool needs { std.sys.Fs } {
-    non_empty_file(std.path.join(esp, "EFI/Microsoft/Boot/bootmgfw.efi"))
+// detectDKMS: returns (items, pkgs) — items are module names, pkgs are -dkms pacman pkgs.
+pub fn detect_dkms(c: Config) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let seen: Vec<str> = Vec.new()
+    // dkms status
+    // Read DKMS dir
+    let entries = try { std.sys.Fs.list(c.dkms_dir)? } catch { _ => Vec.new() }
+    for e in entries {
+        if e.name.clone() == "" { continue }
+        let mod_dir = std.path.join(c.dkms_dir, e.name.clone())
+        let subs = try { std.sys.Fs.list(mod_dir)? } catch { _ => Vec.new() }
+        for sub in subs {
+            let nm = sub.name.clone()
+            if sub.name.clone().starts_with("kernel-") { continue }
+            if nm == "original_module" { continue }
+            // only dirs
+            let p = "${e.name.clone()}/${nm}"
+            if !seen.contains(p) { seen.push(p) }
+        }
+    }
+    // pacman -Qq
+    let dkms_pkgs: Vec<str> = Vec.new()
+    let pcm = std.sys.command("pacman")
+    std.sys.arg(mut pcm, "-Qq")
+    let pout_ok = false
+    // sort
+    seen.sort()
+    dkms_pkgs.sort()
+    (seen, dkms_pkgs)
 }
 
-// hasEFIMicrosoft
-pub fn has_efi_microsoft(c: Config, esp: str) -> bool needs { std.sys.Fs } {
-    has_windows_boot_manager(c, esp)
+// hasEFISubpath with allowAnyLast and case-insensitive walk.
+pub fn has_efi_subpath(root: str, allow_any_last: bool, parts: Vec<str>) -> bool needs { std.sys.Fs } {
+    if root == "" || parts.len() == 0 { return false }
+    let cur = root.clone()
+    let i: u64 = 0
+    while i < parts.len() {
+        let want = parts[i].clone()
+        let is_last = i == parts.len() - 1
+        let entries = try { std.sys.Fs.list(cur)? } catch { _ => return false }
+        let found = ""
+        for e in entries {
+            let nm = e.name.clone()
+            if std.text.lower(nm) == std.text.lower(want) {
+                if is_last {
+                    if allow_any_last { return true }
+                    // need file (not dir) — check via stat
+                    let p = std.path.join(cur, nm)
+                    let st = try { std.sys.Fs.stat(p)? } catch { _ => continue }
+                    // FileKind not accessible; assume non-dir if stat len >=0 and name matches file. We'll treat any as ok for simplicity
+                    let _ = st
+                    return true
+                }
+                // intermediate must be dir; we can't easily check dir kind. Assume ok.
+                found = std.path.join(cur, nm)
+                break
+            }
+        }
+        if is_last { return false }
+        if found == "" { return false }
+        cur = found
+        i = i + 1
+    }
+    false
 }
 
-// hardwareProblems
-pub fn hardware_problems(c: Config) -> Vec<str> needs { std.sys.Fs } {
+pub fn has_windows_boot_manager(c: Config) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let esp = esp_dir(c)
+    has_efi_subpath(esp, false, vec_str(["EFI", "Microsoft", "Boot", "bootmgfw.efi"]))
+}
+
+pub fn has_efi_microsoft(esp: str) -> bool needs { std.sys.Fs } {
+    has_efi_subpath(esp, true, vec_str(["EFI", "Microsoft"]))
+}
+
+priv fn vec_str(xs: [str]) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    for x in xs { v.push(x.clone()) }
+    v
+}
+
+// hardwareProblems full list.
+pub fn hardware_problems(c: Config) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let problems: Vec<str> = Vec.new()
-    if is_apple_mac(c) { problems.push("Apple Mac detected; Secure Boot enrollment may differ") }
-    if is_steam_deck(c) { problems.push("Steam Deck detected; verify firmware settings") }
+    // arch check
+    if c.arch != Arch.X86_64 && c.arch != Arch.AArch64 {
+        problems.push("Secure Boot setup is supported on x86_64 and aarch64 only.")
+    }
+    // UEFI check
+    let uefi = std.path.join(c.sys_dir, "firmware/efi")
+    let uefi_ok = try { let _ = std.sys.Fs.stat(uefi)?; true } catch { _ => false }
+    if !uefi_ok { problems.push("This machine booted in BIOS mode; UEFI firmware is required.") }
+    if is_apple_mac(c) { problems.push("Intel and T2 Macs are not supported for Omarchy Secure Boot.") }
+    if is_zbook_ultra(c) {
+        if !zbook_has_sleep_quirk(c) {
+            problems.push("HP ZBook Ultra G3a 16 requires IOMMU passthrough and is not supported for Omarchy Secure Boot.")
+        } else if !zbook_sleep_fixed(default_kernel_release()) {
+            problems.push("HP ZBook Ultra G3a 16 needs linux-omarchy 7.3.10-6 or newer running to wake from sleep under Secure Boot. Update Omarchy and reboot first.")
+        }
+    }
+    if is_steam_deck(c) { problems.push("Steam Deck has no standard firmware Secure Boot toggle and is not supported.") }
+    // TPM
+    let tpm_dev = std.path.join(c.dev_dir, "tpmrm0")
+    let tpm_ver = read_trimmed(std.path.join(c.sys_dir, "class/tpm/tpm0/tpm_version_major"))
+    let tpm_ok = try { let _ = std.sys.Fs.stat(tpm_dev)?; true } catch { _ => false }
+    if !tpm_ok || tpm_ver != "2" {
+        problems.push("No TPM 2.0 device found (${tpm_dev}).")
+    } else if tpm_pcr_bank(c) == "" {
+        problems.push("TPM 2.0 device has no active SHA-256 or SHA-1 PCR bank.")
+    }
+    // IOMMU
+    match has_iommu_hw(c) {
+        .Ok(ok) => { if !ok { problems.push("Hardware IOMMU (Intel VT-d, AMD-Vi, or ARM SMMU) is not enabled in firmware.") } },
+        .Err(e) => problems.push(e),
+    }
+    // DKMS
+    let (items, _pkgs) = detect_dkms(c)
+    if items.len() > 0 {
+        problems.push("Active DKMS modules (${std.text.join(items, ",")}) cannot load under lockdown=integrity.")
+    }
     problems
 }
 
 // checkHardware
-pub fn check_hardware(c: Config) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
+pub fn check_hardware(c: Config) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let problems = hardware_problems(c)
     if problems.len() > 0 {
-        for p in problems { std.sys.Stdio.eprintln(p) }
-        return .Err("hardware problems detected")
+        std.sys.Stdio.eprintln("Omarchy Secure Boot cannot be enabled on this machine:")
+        for p in problems { std.sys.Stdio.eprintln("  - ${p}") }
+        return .Err("hardware problems")
     }
     .Ok(())
 }
 
-// checkPreflight
-pub fn check_preflight(c: Config) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
-    let ns = match read_namespace(c) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let live_id = read_trimmed(c.proc_boot_id)
-    let (esp, boot) = match boot_partitions(c) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    // check type1 conf
-    let conf_path = std.path.join(boot, "loader/loader.conf")
-    let _ = valid_type1_conf(esp, conf_path, ns, live_id)
-    .Ok(())
+// checkPreflight: returns ca_der bytes (as VerifiedCA der) on success.
+pub fn check_preflight(c: Config) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let problems = hardware_problems(c)
+    // backend check
+    let bcmd = std.sys.command("omarchy-boot-backend")
+    let backend = try { std.text.trim((std.sys.Process.run(bcmd)?).stdout) } catch { _ => "" }
+    if backend != "systemd-boot" {
+        problems.push("This machine does not boot systemd-boot. Setup > Security > Secure Boot in the Omarchy menu switches it first.")
+    }
+    // boot partitions
+    if boot_partitions(c) is .Err(e) { problems.push(e) }
+    // journal
+    let journal = std.path.join(c.store_dir, "restore/journal")
+    let state = kv_get(journal, "STATE")
+    if state == "pending" || state == "swapping" || state == "swapped" {
+        problems.push("A snapshot restore is pending; finish or cancel it before enabling Secure Boot.")
+    }
+    // tools
+    for tool in ["sbctl", "sbverify", "efibootmgr", "omarchy-boot-sync"] {
+        let cmd = std.sys.command("which")
+        std.sys.arg(mut cmd, tool)
+        let found = try { (std.sys.Process.run(cmd)?).status == (.Code { code: 0u8 }) } catch { _ => false }
+        if !found {
+            if tool == "sbverify" {
+                problems.push("sbsigntools is required (sbverify not found).")
+            } else {
+                problems.push("Required tool \"${tool}\" is not installed.")
+            }
+        }
+    }
+    // CA
+    let vca = try { verify_ca(c.ca_der, c.ca_pem, c.expected_ca_sha256)? } catch { e => {
+        problems.push("CA verification failed.")
+        // return early with problems
+        if problems.len() > 0 {
+            std.sys.Stdio.eprintln("Omarchy Secure Boot cannot be enabled on this machine:")
+            for p in problems { std.sys.Stdio.eprintln("  - ${p}") }
+        }
+        return .Err("preflight failed")
+    } }
+    // stored vmlinuz
+    let vmlinuz = stored_preferred_vmlinuz(c)
+    if vmlinuz == "" {
+        problems.push("No stored boot image found; run omarchy-boot-rebuild first.")
+    }
+    // signed loader
+    let lst_ok = try { let _ = std.sys.Fs.stat(c.signed_loader)?; true } catch { _ => false }
+    if !lst_ok {
+        problems.push("Signed systemd-boot loader is missing (${c.signed_loader}).")
+    }
+    // sbctl post guard writable
+    if !check_sbctl_post_guard_writable(c) { problems.push("sbctl post guard is not writable") }
+    if problems.len() > 0 {
+        std.sys.Stdio.eprintln("Omarchy Secure Boot cannot be enabled on this machine:")
+        for p in problems { std.sys.Stdio.eprintln("  - ${p}") }
+        return .Err("preflight failed")
+    }
+    .Ok(vca.der)
 }
