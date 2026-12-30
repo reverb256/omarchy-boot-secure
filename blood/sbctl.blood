@@ -168,9 +168,15 @@ pub fn sbctl_tracked_omarchy_paths(c: Config) -> Vec<str> needs { std.sys.Fs } {
 }
 
 // untrackSBCTLPaths
-pub fn untrack_sbctl_paths(c: Config) -> Result<(), str> needs { std.sys.Fs } {
-    let p = std.path.join(c.store_dir, "tracked-paths")
-    try { std.sys.Fs.remove(p)? } catch { _ => {} }
+pub fn untrack_sbctl_paths(c: Config) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let paths = sbctl_tracked_omarchy_paths(c)
+    for key in paths {
+        let cmd = std.sys.command("sbctl")
+        std.sys.arg(mut cmd, "remove-file")
+        std.sys.arg(mut cmd, key)
+        let out = try { std.sys.Process.run(cmd)? } catch { e => return .Err("sbctl remove-file failed") }
+        match out.status { .Code { code } => { if code != 0u8 { return .Err("sbctl remove-file failed") } }, _ => return .Err("sbctl remove-file failed") }
+    }
     .Ok(())
 }
 
