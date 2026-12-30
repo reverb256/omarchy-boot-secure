@@ -11,6 +11,12 @@ priv fn dirname(p: str) -> str {
 
 pub fn cmd_enable(c: Config, yes: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Clock, std.sys.Env } {
     if require_root(c, "enable") is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    // acquire lock (best-effort)
+    try { std.sys.Fs.make_dir_all(c.store_dir)? } catch { _ => {} }
+    let lock_path = std.path.join(c.store_dir, ".secure-boot.lock")
+    let lock_fd = try { std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreate)? } catch { _ => return 1 }
+    defer try { std.sys.Fs.close(move lock_fd)? } catch { _ => {} }
+    try { std.sys.Fs.lock(lock_fd, std.os.FlockMode.Exclusive)? } catch { _ => {} }
     // already enabled?
     if !yes && state_get(c, "secure_boot") == "enabled" {
         let ca = try { Option.Some(verify_ca(c.ca_der, c.ca_pem, c.expected_ca_sha256)?) } catch { _ => .None }
@@ -93,6 +99,12 @@ pub fn cmd_enable(c: Config, yes: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio,
 }
 
 pub fn cmd_disable(c: Config, yes: bool, force: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Clock, std.sys.Env } {
+    // acquire lock (best-effort)
+    try { std.sys.Fs.make_dir_all(c.store_dir)? } catch { _ => {} }
+    let lock_path = std.path.join(c.store_dir, ".secure-boot.lock")
+    let lock_fd = try { std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreate)? } catch { _ => return 1 }
+    defer try { std.sys.Fs.close(move lock_fd)? } catch { _ => {} }
+    try { std.sys.Fs.lock(lock_fd, std.os.FlockMode.Exclusive)? } catch { _ => {} }
     if require_root(c, "disable") is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
     // firmware off check (unless force)
     if !force {
