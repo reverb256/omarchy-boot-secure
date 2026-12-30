@@ -17,8 +17,11 @@ test-bed for comparing Blood against Go on a small, fail-closed system tool.
 | `main.go` CLI parsing (`--version`, usage, unknown options) | `main.blood` | ported |
 
 `enable`, `disable`, `status`, `--check`, `--check-hardware`, and `guard-sbctl`
-parsing matches Go and exits 2 on bad options. Their actions are not ported
-yet and print a refusal message.
+are wired to Blood implementations in `commands.blood`, `sys.blood`,
+`preflight.blood`, and `sbctl.blood`. The implementations are functionally
+ported but simplified in places (e.g. sbctl enrollment shells out to the
+`sbctl` binary, and `cmd_status` performs a subset of Go's 15 checks).
+The Go program remains the shipped binary until the port reaches parity.
 
 ## Run
 

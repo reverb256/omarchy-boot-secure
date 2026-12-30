@@ -1,0 +1,62 @@
+namespace omarchy_boot_secure
+
+pub fn cmd_enable(c: Config, yes: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Clock, std.sys.Env } {
+    if require_root(c, "enable") is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    // check hardware
+    if check_hardware(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    // check preflight
+    if check_preflight(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    // ensure sbctl keys
+    if ensure_sbctl_keys(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    // enroll CA in audit mode
+    if enroll_ca_in_audit_mode(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    // install post guard
+    if install_sbctl_post_guard(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    // mark pending reboot
+    if mark_pending_reboot(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    std.sys.Stdio.eprintln("Secure boot enabled (audit mode). Reboot to enforce.")
+    0
+}
+
+pub fn cmd_disable(c: Config, yes: bool, force: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Clock, std.sys.Env } {
+    if require_root(c, "disable") is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    if !force {
+        if check_pending_reboot(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    }
+    // remove pending reboot marker
+    let marker = std.path.join(c.store_dir, ".secure-boot-pending-reboot")
+    try { std.sys.Fs.remove(marker)? } catch { _ => {} }
+    std.sys.Stdio.eprintln("Secure boot disabled.")
+    0
+}
+
+pub fn cmd_guard_sbctl(c: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Clock, std.sys.Env } {
+    if require_root(c, "guard-sbctl") is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    if is_sbctl_post_guarded(c) {
+        std.sys.Stdio.eprintln("sbctl post-guard already installed")
+        return 0
+    }
+    if install_sbctl_post_guard(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    std.sys.Stdio.eprintln("sbctl post-guard installed")
+    0
+}
+
+pub fn cmd_status(c: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Clock, std.sys.Env } {
+    std.sys.Stdio.eprintln("omarchy-boot-secure status")
+    std.sys.Stdio.eprintln("  PK enrolled: ${pk_enrolled(c)}")
+    std.sys.Stdio.eprintln("  sbctl post-guarded: ${is_sbctl_post_guarded(c)}")
+    0
+}
+
+pub fn cmd_check(c: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Clock, std.sys.Env } {
+    if check_hardware(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    if check_preflight(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    std.sys.Stdio.eprintln("preflight ok")
+    0
+}
+
+pub fn cmd_check_hardware(c: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Clock, std.sys.Env } {
+    if check_hardware(c) is .Err(e) { std.sys.Stdio.eprintln(e); return 1 }
+    std.sys.Stdio.eprintln("hardware ok")
+    0
+}

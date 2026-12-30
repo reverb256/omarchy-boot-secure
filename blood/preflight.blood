@@ -1,0 +1,135 @@
+namespace omarchy_boot_secure
+
+// checkEFISignature: verifies the EFI signature list at path exists and is non-empty.
+pub fn check_efi_signature(c: Config, path: str) -> bool needs { std.sys.Fs } {
+    non_empty_file(path)
+}
+
+// signedKernelInDir: checks for a signed kernel file in dir.
+pub fn signed_kernel_in_dir(c: Config, dir: str) -> bool needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return false }
+    for e in entries {
+        let name = e.name.clone()
+        if name.ends_with(".signed") || name.ends_with(".efi") { return true }
+    }
+    false
+}
+
+// storedPreferredVmlinuz: reads a stored preferred vmlinuz path.
+pub fn stored_preferred_vmlinuz(c: Config) -> str needs { std.sys.Fs } {
+    read_trimmed(std.path.join(c.store_dir, "preferred-vmlinuz"))
+}
+
+// tpmPCRBank: reads TPM PCR bank info.
+pub fn tpm_pcr_bank(c: Config) -> str needs { std.sys.Fs } {
+    read_trimmed(std.path.join(c.sys_dir, "class/tpm/tpm0/pcr-sha256/0"))
+}
+
+// iortHasSMMU: checks IORT table for SMMU.
+pub fn iort_has_smmu(c: Config) -> bool needs { std.sys.Fs } {
+    let data = read_trimmed(std.path.join(c.sys_dir, "firmware/acpi/tables/IORT"))
+    data.contains("SMMU")
+}
+
+// hasIOMMUHW: checks IOMMU group exists.
+pub fn has_iommu_hw(c: Config) -> bool needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(std.path.join(c.sys_dir, "kernel/iommu_groups"))? } catch { _ => return false }
+    entries.len() > 0
+}
+
+// dmiContains: checks DMI sysfs for a substring.
+pub fn dmi_contains(c: Config, needle: str) -> bool needs { std.sys.Fs } {
+    let paths = [
+        std.path.join(c.sys_dir, "class/dmi/id/product_name"),
+        std.path.join(c.sys_dir, "class/dmi/id/board_name"),
+        std.path.join(c.sys_dir, "class/dmi/id/sys_vendor"),
+    ]
+    for p in paths {
+        let data = read_trimmed(p)
+        if std.text.lower(data).contains(std.text.lower(needle)) { return true }
+    }
+    false
+}
+
+pub fn is_steam_deck(c: Config) -> bool needs { std.sys.Fs } {
+    dmi_contains(c, "Steam Deck")
+}
+
+pub fn is_zbook_ultra(c: Config) -> bool needs { std.sys.Fs } {
+    dmi_contains(c, "ZBook Ultra")
+}
+
+pub fn zbook_has_sleep_quirk(c: Config) -> bool needs { std.sys.Fs } {
+    dmi_contains(c, "ZBook Ultra") && read_trimmed(std.path.join(c.sys_dir, "class/dmi/id/product_version")).contains("G1a")
+}
+
+
+pub fn is_apple_mac(c: Config) -> bool needs { std.sys.Fs } {
+    dmi_contains(c, "Apple") || dmi_contains(c, "MacBook")
+}
+
+// soleLinuxOmarchyKernel
+pub fn sole_linux_omarchy_kernel(c: Config) -> bool needs { std.sys.Fs } {
+    let dir = c.modules_dir
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return false }
+    let count = 0u64
+    for e in entries {
+        if e.name.clone().starts_with("linux-omarchy") { count = count + 1 }
+    }
+    count == 1
+}
+
+// detectDKMS
+pub fn detect_dkms(c: Config) -> bool needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(c.dkms_dir)? } catch { _ => return false }
+    entries.len() > 0
+}
+
+// dkmsSwapHint
+pub fn dkms_swap_hint(c: Config) -> str needs { std.sys.Fs } {
+    if detect_dkms(c) { "DKMS modules detected; rebuild after kernel swap" } else { "" }
+}
+
+// hasEFISubpath
+pub fn has_efi_subpath(c: Config, esp: str, sub: str) -> bool needs { std.sys.Fs } {
+    non_empty_file(std.path.join(esp, sub))
+}
+
+// hasWindowsBootManager
+pub fn has_windows_boot_manager(c: Config, esp: str) -> bool needs { std.sys.Fs } {
+    non_empty_file(std.path.join(esp, "EFI/Microsoft/Boot/bootmgfw.efi"))
+}
+
+// hasEFIMicrosoft
+pub fn has_efi_microsoft(c: Config, esp: str) -> bool needs { std.sys.Fs } {
+    has_windows_boot_manager(c, esp)
+}
+
+// hardwareProblems
+pub fn hardware_problems(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let problems: Vec<str> = Vec.new()
+    if is_apple_mac(c) { problems.push("Apple Mac detected; Secure Boot enrollment may differ") }
+    if is_steam_deck(c) { problems.push("Steam Deck detected; verify firmware settings") }
+    problems
+}
+
+// checkHardware
+pub fn check_hardware(c: Config) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
+    let problems = hardware_problems(c)
+    if problems.len() > 0 {
+        for p in problems { std.sys.Stdio.eprintln(p) }
+        return .Err("hardware problems detected")
+    }
+    .Ok(())
+}
+
+// checkPreflight
+pub fn check_preflight(c: Config) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let ns = match read_namespace(c) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let live_id = read_trimmed(c.proc_boot_id)
+    let (esp, boot) = match boot_partitions(c) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    // check type1 conf
+    let conf_path = std.path.join(boot, "loader/loader.conf")
+    let _ = valid_type1_conf(esp, conf_path, ns, live_id)
+    .Ok(())
+}

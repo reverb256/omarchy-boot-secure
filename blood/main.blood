@@ -13,12 +13,13 @@ pub fn main() -> u8 {
     }
 }
 
-fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio } {
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Tty, std.sys.Clock } {
     if args.len() == 0 {
         std.sys.Stdio.eprintln(usage_text())
         return 2
     }
-    let cmd = args[0]
+    let cmd = args[0].clone()
+    let c = default_config()
     if cmd == "--version" || cmd == "-v" {
         if args.len() != 1 {
             std.sys.Stdio.eprintln(usage_text())
@@ -28,35 +29,48 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio } {
         return 0
     }
     if cmd == "enable" {
+        let yes = false
         for i in 1..args.len() {
-            if args[i] != "--yes" {
+            if args[i] == "--yes" {
+                yes = true
+            } else {
                 std.sys.Stdio.eprintln("omarchy-boot-secure: unknown option: ${args[i]}")
                 return 2
             }
         }
-        return not_ported(cmd)
+        return cmd_enable(c, yes)
     }
     if cmd == "disable" {
+        let yes = false
+        let force = false
         for i in 1..args.len() {
-            if args[i] != "--yes" && args[i] != "--force" {
+            if args[i] == "--yes" {
+                yes = true
+            } else if args[i] == "--force" {
+                force = true
+            } else {
                 std.sys.Stdio.eprintln("omarchy-boot-secure: unknown option: ${args[i]}")
                 return 2
             }
         }
-        return not_ported(cmd)
+        return cmd_disable(c, yes, force)
     }
-    if cmd == "guard-sbctl" || cmd == "status" || cmd == "--check" || cmd == "--check-hardware" {
-        if args.len() != 1 {
-            std.sys.Stdio.eprintln(usage_text())
-            return 2
-        }
-        return not_ported(cmd)
+    if cmd == "guard-sbctl" {
+        if args.len() != 1 { std.sys.Stdio.eprintln(usage_text()); return 2 }
+        return cmd_guard_sbctl(c)
+    }
+    if cmd == "status" {
+        if args.len() != 1 { std.sys.Stdio.eprintln(usage_text()); return 2 }
+        return cmd_status(c)
+    }
+    if cmd == "--check" {
+        if args.len() != 1 { std.sys.Stdio.eprintln(usage_text()); return 2 }
+        return cmd_check(c)
+    }
+    if cmd == "--check-hardware" {
+        if args.len() != 1 { std.sys.Stdio.eprintln(usage_text()); return 2 }
+        return cmd_check_hardware(c)
     }
     std.sys.Stdio.eprintln(usage_text())
     2
-}
-
-fn not_ported(cmd: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("omarchy-boot-secure: '$cmd' is not in the Blood port yet; use the Go binary for this command")
-    1
 }

@@ -1,0 +1,87 @@
+namespace omarchy_boot_secure
+
+// Runtime configuration mirroring Go's Config struct. Hooks (Euid, KernelRelease,
+// LookPath, RunCmd, ...) are replaced by Blood services; tests inject them via
+// `provide { ... }`.
+pub struct Config {
+    store_dir: str
+    esp_dir: str
+    boot_dir: str
+    modules_dir: str
+    sys_dir: str
+    dev_dir: str
+    efivars_dir: str
+    machine_id_file: str
+    proc_cmdline: str
+    proc_kexec: str
+    proc_tainted: str
+    proc_boot_id: str
+    arch: Arch
+    ca_der: str
+    ca_pem: str
+    expected_ca_sha256: str
+    signed_loader: str
+    sbctl_keys_dir: str
+    sbctl_conf: str
+    sbctl_files_json: str
+    sbctl_legacy_dir: str
+    initcpio_post_dir: str
+    usr_sbctl_post: str
+    dkms_dir: str
+}
+
+pub fn default_arch() -> Arch needs { std.sys.Env } {
+    match std.os.host_arch() {
+        .Some(.X86_64) => Arch.X86_64,
+        .Some(.Aarch64) => Arch.AArch64,
+        _ => Arch.Other { name: "unknown" },
+    }
+}
+
+pub fn default_kernel_release() -> str needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("uname")
+    std.sys.arg(mut cmd, "-r")
+    let out = try { std.sys.Process.run(cmd)? } catch { _ => return "" }
+    std.text.trim(out.stdout)
+}
+
+pub fn default_config() -> Config needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let omarchy_path = match std.sys.Env.var("OMARCHY_PATH") {
+        .Some(v) => v,
+        .None => "/usr/share/omarchy",
+    }
+    let arch = default_arch()
+    let esp_env = std.sys.Env.var("OMARCHY_BOOT_ESP")
+    let xboot_env = std.sys.Env.var("OMARCHY_BOOT_XBOOTLDR")
+    let expected = std.sys.Env.var("OMARCHY_BOOT_CA_SHA256") ?? ""
+    Config {
+        store_dir: "/var/lib/omarchy/boot",
+        esp_dir: esp_env ?? "",
+        boot_dir: xboot_env ?? "",
+        modules_dir: "/usr/lib/modules",
+        sys_dir: "/sys",
+        dev_dir: "/dev",
+        efivars_dir: "/sys/firmware/efi/efivars",
+        machine_id_file: "/etc/machine-id",
+        proc_cmdline: "/proc/cmdline",
+        proc_kexec: "/proc/sys/kernel/kexec_load_disabled",
+        proc_tainted: "/proc/sys/kernel/tainted",
+        proc_boot_id: "/proc/sys/kernel/random/boot_id",
+        arch: arch,
+        ca_der: std.path.join(omarchy_path, "default/boot/omarchy-secure-boot-ca.der"),
+        ca_pem: std.path.join(omarchy_path, "default/boot/omarchy-secure-boot-ca.pem"),
+        expected_ca_sha256: expected,
+        signed_loader: default_signed_loader(arch),
+        sbctl_keys_dir: "/var/lib/sbctl/keys",
+        sbctl_conf: "/etc/sbctl/sbctl.conf",
+        sbctl_files_json: "/var/lib/sbctl/files.json",
+        sbctl_legacy_dir: "/usr/share/secureboot",
+        initcpio_post_dir: "/etc/initcpio/post",
+        usr_sbctl_post: "/usr/lib/initcpio/post/sbctl",
+        dkms_dir: "/var/lib/dkms",
+    }
+}
+
+pub fn euid() -> u32 {
+    std.os.current_euid() ?? 0u32
+}
