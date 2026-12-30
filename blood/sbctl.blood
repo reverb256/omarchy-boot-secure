@@ -116,8 +116,13 @@ pub fn remove_pending_reboot_unless_pk_enrolled(c: Config) -> Result<(), str> ne
     .Ok(())
 }
 
-// clearEFIVarImmutable: no-op (Blood lacks ioctl). Returns Ok.
-pub fn clear_efi_var_immutable(c: Config, path: str) -> Result<(), str> {
+// clearEFIVarImmutable: clear FS_IMMUTABLE_FL via chattr (Blood lacks generic ioctl).
+// Best-effort: failures (e.g. unsupported filesystem) are ignored.
+pub fn clear_efi_var_immutable(c: Config, path: str) -> Result<(), str> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("chattr")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, path)
+    try { let _ = std.sys.Process.run(cmd)? } catch { _ => {} }
     .Ok(())
 }
 
