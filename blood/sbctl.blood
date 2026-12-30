@@ -118,14 +118,6 @@ pub fn remove_pending_reboot_unless_pk_enrolled(c: Config) -> Result<(), str> ne
 
 // clearEFIVarImmutable: clear FS_IMMUTABLE_FL via chattr (Blood lacks generic ioctl).
 // Best-effort: failures (e.g. unsupported filesystem) are ignored.
-pub fn clear_efi_var_immutable(c: Config, path: str) -> Result<(), str> needs { std.sys.Process, std.sys.Stdio } {
-    let cmd = std.sys.command("chattr")
-    std.sys.arg(mut cmd, "-i")
-    std.sys.arg(mut cmd, path)
-    try { let _ = std.sys.Process.run(cmd)? } catch { _ => {} }
-    .Ok(())
-}
-
 // writeEFIAuth: writes EFI auth file.
 pub fn write_efi_auth(c: Config, path: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs } fails { std.sys.IoError } {
     atomic_write_file(path, data, 0o644u32)?
@@ -187,12 +179,6 @@ pub fn check_sbctl_post_guard_writable(c: Config) -> bool needs { std.sys.Fs } {
     non_empty_file(c.usr_sbctl_post)
 }
 
-// installSBCTLPostGuard
-pub fn install_sbctl_post_guard(c: Config) -> Result<(), str> needs { std.sys.Fs } {
-    let content = "#!/bin/sh\n# omarchy-boot-secure sbctl post-guard\n"
-    try { atomic_write_file(c.usr_sbctl_post, std.bytes.of_str(content), 0o755u32)? } catch { e => return .Err("write failed") }
-    .Ok(())
-}
 
 // isSBCTLPostGuarded
 pub fn is_sbctl_post_guarded(c: Config) -> bool needs { std.sys.Fs } {
@@ -203,4 +189,24 @@ pub fn is_sbctl_post_guarded(c: Config) -> bool needs { std.sys.Fs } {
 // formatCmdErr
 pub fn format_cmd_err(cmd: str, code: i32, stderr: str) -> str {
     "${cmd} failed (exit ${code}): ${stderr}"
+}
+
+// clearEFIVarImmutable: clear FS_IMMUTABLE_FL via chattr (Blood's ioctl takes SockValue;
+// FS_IOC_GETFLAGS/SETFLAGS need a raw int* pointer, which Blood cannot express directly).
+pub fn clear_efi_var_immutable(c: Config, path: str) -> Result<(), str> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("chattr")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, path)
+    try { let _ = std.sys.Process.run(cmd)? } catch { _ => {} }
+    .Ok(())
+}
+pub fn install_sbctl_post_guard(c: Config) -> Result<(), str> needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(c.initcpio_post_dir)? } catch { _ => {} }
+    let qca = shell_quote(c.ca_pem)
+    let qusr = shell_quote(c.usr_sbctl_post)
+    let script = "#!/usr/bin/bash\n# omarchy-boot-secure managed sbctl post hook\nKERNEL_FILE=\"$$1\"\nUKI_FILE=\"$$3\"\nIMAGE_FILE=\"$$KERNEL_FILE\"\nif [[ -n $${KERNELDESTINATION:-} && -f $${KERNELDESTINATION:-} ]]; then\n  IMAGE_FILE=\"$$KERNELDESTINATION\"\nfi\nif [[ -n $$UKI_FILE ]]; then\n  IMAGE_FILE=\"$$UKI_FILE\"\nfi\nif [[ -n $$IMAGE_FILE && -s $$IMAGE_FILE && -r ${qca} ]] && sbverify --cert ${qca} \"$$IMAGE_FILE\" >/dev/null 2>&1; then\n  exit 0\nfi\nif [[ -x ${qusr} ]]; then\n  exec ${qusr} \"$$@\"\nfi\n"
+    let guard = std.path.join(c.initcpio_post_dir, "sbctl")
+    try { atomic_write_file(guard, std.bytes.of_str(script), 0o755u32)? } catch { e => return .Err("write failed") }
+    try { sync_dir(c.initcpio_post_dir)? } catch { _ => {} }
+    .Ok(())
 }
