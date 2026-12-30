@@ -416,3 +416,83 @@ pub fn check_preflight(c: Config) -> Result<Vec<u8>, str> needs { std.sys.Fs, st
     }
     .Ok(vca.der)
 }
+
+// dkmsSwapHint: returns a suggestion string when DKMS packages can be swapped.
+fn join_strs(items: Vec<str>, sep: str) -> str {
+    let out = "".clone()
+    let first = true
+    for it in items {
+        if first {
+            std.text.push(mut out, it.clone())
+            first = false
+        } else {
+            std.text.push(mut out, sep.clone())
+            std.text.push(mut out, it.clone())
+        }
+    }
+    out
+}
+
+pub fn dkms_swap_hint(c: Config, dkms_pkgs: Vec<str>) -> str needs { std.sys.Fs } {
+    let from: Vec<str> = Vec.new()
+    let install: Vec<str> = Vec.new()
+    let remove: Vec<str> = Vec.new()
+    for pkg in dkms_pkgs {
+        let on_aarch64 = match pkg {
+            "nvidia-open-dkms" => true,
+            "v4l2loopback-dkms" => true,
+            "xpadneo-dkms" => true,
+            _ => false,
+        }
+        let do_remove = match pkg {
+            "intel-ipu7-drivers-dkms" => true,
+            "v4l2loopback-dkms" => true,
+            _ => false,
+        }
+        let arch_ok = c.arch == Arch.X86_64 || (c.arch == Arch.AArch64 && on_aarch64)
+        if pkg == "nvidia-open-dkms" && arch_ok {
+            from.push(pkg.clone())
+            install.push("linux-omarchy-nvidia-open".clone())
+            if do_remove { remove.push(pkg.clone()) }
+        } else if pkg == "nvidia-580xx-dkms" && c.arch == Arch.X86_64 {
+            from.push(pkg.clone())
+            install.push("linux-omarchy-nvidia-580xx".clone())
+            if do_remove { remove.push(pkg.clone()) }
+        } else if pkg == "intel-ipu7-drivers-dkms" && c.arch == Arch.X86_64 {
+            from.push(pkg.clone())
+            install.push("linux-omarchy-ipu7".clone())
+            if do_remove { remove.push(pkg.clone()) }
+        } else if pkg == "v4l2loopback-dkms" && arch_ok {
+            from.push(pkg.clone())
+            install.push("linux-omarchy-v4l2loopback".clone())
+            if do_remove { remove.push(pkg.clone()) }
+        } else if pkg == "openrazer-driver-dkms" && c.arch == Arch.X86_64 {
+            from.push(pkg.clone())
+            install.push("linux-omarchy-openrazer".clone())
+            install.push("openrazer-driver".clone())
+            if do_remove { remove.push(pkg.clone()) }
+        } else if pkg == "xpadneo-dkms" && arch_ok {
+            from.push(pkg.clone())
+            install.push("linux-omarchy-xpadneo".clone())
+            install.push("xpadneo".clone())
+            if do_remove { remove.push(pkg.clone()) }
+        }
+    }
+    if from.is_empty() || !sole_linux_omarchy_kernel(c) {
+        return ""
+    }
+    let cmd = "sudo pacman -S ".clone()
+    std.text.push(mut cmd, join_strs(install, " "))
+    if !remove.is_empty() {
+        let r = cmd.clone()
+        std.text.push(mut r, " && sudo pacman -Rns ".clone())
+        std.text.push(mut r, join_strs(remove, " "))
+        r
+    } else {
+        let r = " Replace ".clone()
+        std.text.push(mut r, join_strs(from, ", "))
+        std.text.push(mut r, " with: ".clone())
+        std.text.push(mut r, cmd.clone())
+        r
+    }
+}
