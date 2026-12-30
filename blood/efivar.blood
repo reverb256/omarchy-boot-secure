@@ -1,0 +1,62 @@
+namespace omarchy_boot_secure
+
+pub enum EfivarError {
+    Missing,
+    Bad { message: str },
+}
+
+priv fn io_kind_of_read(path: str) -> Result<Vec<u8>, std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+}
+
+// Read a 1-byte UEFI boolean variable (4-byte attributes + 0 or 1).
+pub fn efivar_bool(dir: str, name: str) -> Result<bool, EfivarError> needs { std.sys.Fs } {
+    let path = std.path.join(dir, "${name}-${EFI_GLOBAL_GUID}")
+    let raw = match io_kind_of_read(path) {
+        .Ok(v) => v,
+        .Err(.NotFound) => return .Err(.Missing),
+        .Err(_) => return .Err(.Bad { message: "read efivar $path failed" }),
+    }
+    if raw.len() != 5 {
+        return .Err(.Bad { message: "efivar $path has unexpected length ${raw.len()} (want 5)" })
+    }
+    if raw[4] != 0 && raw[4] != 1 {
+        return .Err(.Bad { message: "efivar $path has invalid boolean value ${raw[4]}" })
+    }
+    .Ok(raw[4] == 1)
+}
+
+// Check whether der is enrolled as an X.509 certificate in the named firmware
+// signature database variable.
+pub fn cert_in_signature_db(dir: str, name: str, guid: str, der: [u8]) -> Result<bool, EfivarError> needs { std.sys.Fs } {
+    if der.len() == 0 {
+        return .Err(.Bad { message: "empty DER certificate" })
+    }
+    let path = std.path.join(dir, "${name}-${guid}")
+    let raw = match io_kind_of_read(path) {
+        .Ok(v) => v,
+        .Err(.NotFound) => return .Ok(false),
+        .Err(_) => return .Err(.Bad { message: "read efivar $path failed" }),
+    }
+    let certs: Vec<Vec<u8>> = try {
+        parse_esl_certs(raw)?
+    } catch {
+        BootError.Bad { message } => return .Err(EfivarError.Bad { message }),
+    }
+    for cert in certs {
+        if bytes_eq(cert.view_of(), der) { return .Ok(true) }
+    }
+    .Ok(false)
+}
+
+// Check whether ca_der is enrolled as an X.509 certificate in firmware db.
+pub fn ca_in_db(dir: str, ca_der: [u8]) -> Result<bool, EfivarError> needs { std.sys.Fs } {
+    if ca_der.len() == 0 {
+        return .Err(.Bad { message: "empty CA DER certificate" })
+    }
+    cert_in_signature_db(dir, "db", EFI_SEC_DB_GUID, ca_der)
+}

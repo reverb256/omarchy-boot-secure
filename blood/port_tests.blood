@@ -1,0 +1,452 @@
+namespace omarchy_boot_secure
+
+// ---- hash vectors ----
+
+test "sha256 vectors" {
+    let empty = sha256(std.bytes.of_str(""))
+    assert std.enc.hex_str(empty) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let abc = sha256(std.bytes.of_str("abc"))
+    assert std.enc.hex_str(abc) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let two = sha256(std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))
+    assert std.enc.hex_str(two) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "sha1 vectors" {
+    let empty = sha1(std.bytes.of_str(""))
+    assert std.enc.hex_str(empty) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    let abc = sha1(std.bytes.of_str("abc"))
+    assert std.enc.hex_str(abc) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+}
+
+test "sha256 pinned CA rule" {
+    assert is_valid_sha256_hex("b9b3aef73dd1b80336f2ecd768a96d7697decbc1e22e23c6f9311c069c997307")
+    assert !is_valid_sha256_hex("B9B3AEF73DD1B80336F2ECD768A96D7697DECBC1E22E23C6F9311C069C997307")
+    assert !is_valid_sha256_hex(" abc")
+    assert expected_ca_sha256("")? == pinned_ca_sha256()
+    assert expected_ca_sha256("b9b3aef73dd1b80336f2ecd768a96d7697decbc1e22e23c6f9311c069c997307")? == pinned_ca_sha256()
+}
+
+// ---- cmdline ----
+
+test "split kernel cmdline" {
+    let t = split_kernel_cmdline("  root=UUID=1 lockdown=integrity\t\"quoted value\" a=1 ")
+    assert t.len() == 4
+    assert t[0] == "root=UUID=1"
+    assert t[1] == "lockdown=integrity"
+    assert t[2] == "quoted value"
+    assert t[3] == "a=1"
+
+    let q = split_kernel_cmdline("iommu.passthrough=\"1\" x")
+    assert q.len() == 2
+    assert q[0] == "iommu.passthrough=1"
+
+    let dd = split_kernel_cmdline("root=1 -- lockdown=integrity iommu.passthrough=0")
+    assert dd.len() == 1
+    assert dd[0] == "root=1"
+
+    let only = split_kernel_cmdline("-- x")
+    assert only.len() == 0
+
+    let empty = split_kernel_cmdline("   ")
+    assert empty.len() == 0
+}
+
+test "parse kernel bool" {
+    for s in ["y", "Y", "yes", "YES", "true", "T", "t", "1", "on", "ON"] {
+        let v = parse_kernel_bool(s)
+        assert v is .Some(x) && x == true
+    }
+    for s in ["n", "N", "no", "false", "F", "f", "0", "off", "OFF"] {
+        let v = parse_kernel_bool(s)
+        assert v is .Some(x) && x == false
+    }
+    assert parse_kernel_bool("") is .None
+    assert parse_kernel_bool("x") is .None
+    assert parse_kernel_bool("o") is .None
+}
+
+test "iommu passthrough off" {
+    assert iommu_passthrough_off(split_kernel_cmdline("iommu.passthrough=0"))
+    assert !iommu_passthrough_off(split_kernel_cmdline("iommu.passthrough=1"))
+    assert !iommu_passthrough_off(split_kernel_cmdline("iommu.passthrough=\"1\""))
+    assert !iommu_passthrough_off(split_kernel_cmdline("iommu=pt"))
+    assert iommu_passthrough_off(split_kernel_cmdline("iommu=nopt"))
+    assert !iommu_passthrough_off(split_kernel_cmdline("iommu.passthrough=0 iommu=pt"))
+    assert iommu_passthrough_off(split_kernel_cmdline("iommu.passthrough=0 -- iommu=pt"))
+}
+
+test "kexec cmdline disabled" {
+    assert kexec_cmdline_disabled(split_kernel_cmdline("sysctl.kernel.kexec_load_disabled=1"))
+    assert kexec_cmdline_disabled(split_kernel_cmdline("sysctl/kernel/kexec_load_disabled=1"))
+    assert !kexec_cmdline_disabled(split_kernel_cmdline("sysctl.kernel.kexec_load_disabled=0"))
+    assert !kexec_cmdline_disabled(split_kernel_cmdline("-- sysctl.kernel.kexec_load_disabled=1"))
+}
+
+// ---- hardware predicates ----
+
+test "acpi table names" {
+    assert is_acpi_table_name("DMAR", "DMAR")
+    assert is_acpi_table_name("DMAR1", "DMAR")
+    assert is_acpi_table_name("DMAR123", "DMAR")
+    assert !is_acpi_table_name("DMAR0", "DMAR")
+    assert !is_acpi_table_name("DMAR1234", "DMAR")
+    assert !is_acpi_table_name("DMARX", "DMAR")
+    assert !is_acpi_table_name("dmar", "DMAR")
+    assert is_acpi_table_name("IORT", "IORT")
+}
+
+test "zbook sleep quirk kernel versions" {
+    assert !zbook_sleep_fixed("7.3.10-5-omarchy")
+    assert !zbook_sleep_fixed("7.3.9-7-omarchy")
+    assert zbook_sleep_fixed("7.3.10-6-omarchy")
+    assert zbook_sleep_fixed("7.3.10-10-omarchy")
+    assert zbook_sleep_fixed("7.3.10-6-omarchy-eevdf")
+    assert zbook_sleep_fixed("7.3.10-6-omarchy-muqss")
+    assert zbook_sleep_fixed("7.4.0-1-omarchy-eevdf")
+    assert !zbook_sleep_fixed("7.3.10-6-custom-omarchy")
+    assert !zbook_sleep_fixed("7.3.10-6-omarchyfoo")
+    assert !zbook_sleep_fixed("7.3.10-6-omarchy-bore")
+    assert !zbook_sleep_fixed("7.4.-1-0-omarchy")
+    assert !zbook_sleep_fixed(" 7.3.10-6-omarchy")
+    assert !zbook_sleep_fixed("+7.3.10-6-omarchy")
+    assert !zbook_sleep_fixed("7.4.1-arch1-1")
+    assert !zbook_sleep_fixed("6.18.66-1-lts")
+    assert !zbook_sleep_fixed("")
+}
+
+// ---- byte builders for parser tests ----
+
+fn push_u16_le(mut b: Vec<u8>, v: u16) {
+    b.push((v & 0xff).to_u8())
+    b.push((v >> 8).to_u8())
+}
+
+fn push_u32_le(mut b: Vec<u8>, v: u32) {
+    b.push((v & 0xff).to_u8())
+    b.push(((v >> 8) & 0xff).to_u8())
+    b.push(((v >> 16) & 0xff).to_u8())
+    b.push(((v >> 24) & 0xff).to_u8())
+}
+
+fn push_u64_le(mut b: Vec<u8>, v: u64) {
+    for j in 0..8 {
+        b.push(((v >> (j * 8)) & 0xff).to_u8())
+    }
+}
+
+fn push_bytes(mut b: Vec<u8>, data: [u8]) {
+    for i in 0..data.len() { b.push(data[i]) }
+}
+
+fn push_str(mut b: Vec<u8>, s: str) {
+    for i in 0..s.len() { b.push(s.byte(i)) }
+}
+
+fn push_db_guid(mut b: Vec<u8>) {
+    for i in 0..16 { b.push(EFI_SEC_DB_GUID_WIRE[i]) }
+}
+
+fn push_shim_guid(mut b: Vec<u8>) {
+    b.push(0x50)
+    b.push(0xab)
+    b.push(0x5d)
+    b.push(0x60)
+    for _ in 0..12 { b.push(0) }
+}
+
+// ---- ESL tests ----
+
+struct TestESLEntry { kind: u8, data: Vec<u8> }
+
+fn build_esl_var(entries: Vec<TestESLEntry>) -> Vec<u8> {
+    let buf = Vec.new<u8>()
+    push_u32_le(mut buf, 0x27)
+    for e in entries {
+        if e.kind == 0 {
+            buf.push(0x26)
+            for _ in 0..15 { buf.push(0) }
+        } else {
+            push_bytes(mut buf, EFI_CERT_X509_WIRE)
+        }
+        let sig_size = e.data.len().to_u32() + 16
+        push_u32_le(mut buf, sig_size + 28)
+        push_u32_le(mut buf, 0)
+        push_u32_le(mut buf, sig_size)
+        for _ in 0..16 { buf.push(0) }
+        for i in 0..e.data.len() { buf.push(e.data[i]) }
+    }
+    buf
+}
+
+test "parse ESL certs" {
+    let c1 = Vec.new<u8>()
+    c1.push(1)
+    c1.push(2)
+    c1.push(3)
+    let c2 = Vec.new<u8>()
+    c2.push(4)
+    c2.push(5)
+    c2.push(6)
+    let sha_data = Vec.new<u8>()
+    for _ in 0..32 { sha_data.push(0) }
+    let entry1 = TestESLEntry { kind: 0, data: sha_data }
+    let entry2 = TestESLEntry { kind: 1, data: c1 }
+    let entry3 = TestESLEntry { kind: 1, data: c2 }
+    let entries = Vec.new<TestESLEntry>()
+    entries.push(entry1)
+    entries.push(entry2)
+    entries.push(entry3)
+
+    let raw = build_esl_var(entries)
+    let certs = parse_esl_certs(raw)?
+    assert certs.len() == 2
+    assert bytes_eq(certs[0], [1, 2, 3])
+    assert bytes_eq(certs[1], [4, 5, 6])
+}
+
+test "parse ESL rejects malformed input" {
+    let short = [1u8, 2]
+    assert (try { parse_esl_certs(short)?; true }).is_err()
+    let twenty: [u8; 20] = [0; 20]
+    assert (try { parse_esl_certs(twenty)?; true }).is_err()
+
+    // Nonzero header size for EFI_CERT_X509_GUID must fail.
+    let bad = Vec.new<u8>()
+    push_u32_le(mut bad, 0x27)
+    push_bytes(mut bad, EFI_CERT_X509_WIRE)
+    let sig_size: u32 = 16 + 3
+    push_u32_le(mut bad, 28 + 4 + sig_size)
+    push_u32_le(mut bad, 4)
+    push_u32_le(mut bad, sig_size)
+    bad.push(0xde)
+    bad.push(0xad)
+    bad.push(0xbe)
+    bad.push(0xef)
+    for _ in 0..16 { bad.push(0) }
+    bad.push(1)
+    bad.push(2)
+    bad.push(3)
+    assert (try { parse_esl_certs(bad)?; true }).is_err()
+}
+
+// ---- PCR7 tests ----
+
+struct TestAuth { kind: u8, name: str, data: Vec<u8> }
+
+fn build_authority_payload(auth: TestAuth) -> Vec<u8> {
+    let ev = Vec.new<u8>()
+    if auth.kind == 0 { push_db_guid(mut ev) } else { push_shim_guid(mut ev) }
+    push_u64_le(mut ev, auth.name.len())
+    let var_data_len: u64 = if auth.data.len() > 0 { auth.data.len() + 16 } else { 0 }
+    push_u64_le(mut ev, var_data_len)
+    for i in 0..auth.name.len() {
+        ev.push(auth.name.byte(i))
+        ev.push(0)
+    }
+    if auth.data.len() > 0 {
+        for _ in 0..16 { ev.push(0) }
+        for i in 0..auth.data.len() { ev.push(auth.data[i]) }
+    }
+    ev
+}
+
+fn write_event2(mut buf: Vec<u8>, with_sha256: bool, pcr: u32, ev_type: u32, event_data: [u8]) {
+    let d1 = sha1(event_data)
+    push_u32_le(mut buf, pcr)
+    push_u32_le(mut buf, ev_type)
+    if with_sha256 { push_u32_le(mut buf, 2) } else { push_u32_le(mut buf, 1) }
+    push_u16_le(mut buf, TPM_ALG_SHA1)
+    for i in 0..20 { buf.push(d1[i]) }
+    if with_sha256 {
+        let d2 = sha256(event_data)
+        push_u16_le(mut buf, TPM_ALG_SHA256)
+        for i in 0..32 { buf.push(d2[i]) }
+    }
+    push_u32_le(mut buf, event_data.len().to_u32())
+    push_bytes(mut buf, event_data)
+}
+
+fn build_event_log(with_sha256: bool, auths: Vec<TestAuth>) -> Vec<u8> {
+    let buf = Vec.new<u8>()
+    let spec = Vec.new<u8>()
+    push_str(mut spec, "Spec ID Event03")
+    spec.push(0)
+    push_u32_le(mut spec, 0)
+    spec.push(0)
+    spec.push(2)
+    spec.push(106)
+    spec.push(2)
+    if with_sha256 { push_u32_le(mut spec, 2) } else { push_u32_le(mut spec, 1) }
+    push_u16_le(mut spec, TPM_ALG_SHA1)
+    push_u16_le(mut spec, 20)
+    if with_sha256 {
+        push_u16_le(mut spec, TPM_ALG_SHA256)
+        push_u16_le(mut spec, 32)
+    }
+    spec.push(0)
+
+    push_u32_le(mut buf, 0)
+    push_u32_le(mut buf, EV_NO_ACTION)
+    for _ in 0..20 { buf.push(0) }
+    push_u32_le(mut buf, spec.len().to_u32())
+    for i in 0..spec.len() { buf.push(spec[i]) }
+
+    let cfg = std.bytes.of_str("SecureBootConfig")
+    write_event2(mut buf, with_sha256, 7, 0x80000001, cfg)
+    let sep: [u8; 4] = [0, 0, 0, 0]
+    write_event2(mut buf, with_sha256, 7, 0x00000004, sep)
+    for auth in auths {
+        let ev = build_authority_payload(auth)
+        write_event2(mut buf, with_sha256, 7, EV_EFI_VARIABLE_AUTHORITY, ev)
+    }
+    buf
+}
+
+fn build_legacy_log(spec_sig: str, auths: Vec<TestAuth>) -> Vec<u8> {
+    let buf = Vec.new<u8>()
+    if spec_sig != "" {
+        let spec = Vec.new<u8>()
+        push_str(mut spec, spec_sig)
+        spec.push(0)
+        for _ in 0..9 { spec.push(0) }
+        write_event1(mut buf, 0, EV_NO_ACTION, spec)
+    } else {
+        let crtm: [u8; 5] = [67, 82, 84, 77, 0]
+        write_event1(mut buf, 0, 0x00000008, crtm)
+    }
+    let cfg = std.bytes.of_str("SecureBootConfig")
+    write_event1(mut buf, 7, 0x80000001, cfg)
+    let sep: [u8; 4] = [0, 0, 0, 0]
+    write_event1(mut buf, 7, 0x00000004, sep)
+    for auth in auths {
+        let ev = build_authority_payload(auth)
+        write_event1(mut buf, 7, EV_EFI_VARIABLE_AUTHORITY, ev)
+    }
+    buf
+}
+
+fn write_event1(mut buf: Vec<u8>, pcr: u32, ev_type: u32, event_data: [u8]) {
+    let d = sha1(event_data)
+    push_u32_le(mut buf, pcr)
+    push_u32_le(mut buf, ev_type)
+    for i in 0..20 { buf.push(d[i]) }
+    push_u32_le(mut buf, event_data.len().to_u32())
+    push_bytes(mut buf, event_data)
+}
+
+fn db_auth(data: Vec<u8>) -> TestAuth { TestAuth { kind: 0, name: "db", data: data.clone() } }
+fn shim_auth(data: Vec<u8>) -> TestAuth { TestAuth { kind: 1, name: "Shim", data: data.clone() } }
+fn dbx_auth(data: Vec<u8>) -> TestAuth { TestAuth { kind: 0, name: "dbx", data: data.clone() } }
+
+fn test_auth_with(guid: u8, name: str, data: Vec<u8>) -> TestAuth {
+    TestAuth { kind: guid, name: name.clone(), data: data.clone() }
+}
+
+test "pcr7 matches db authority and ignores non-db" {
+    let ca_a = Vec.new<u8>()
+    ca_a.push(0x30)
+    ca_a.push(0x82)
+    ca_a.push(0x01)
+    ca_a.push(0x0a)
+    ca_a.push(0xaa)
+    let ca_b = Vec.new<u8>()
+    ca_b.push(0x30)
+    ca_b.push(0x82)
+    ca_b.push(0x01)
+    ca_b.push(0x0b)
+    ca_b.push(0xbb)
+
+    let auths = Vec.new<TestAuth>()
+    auths.push(db_auth(ca_a))
+    auths.push(shim_auth(ca_b))
+    auths.push(dbx_auth(ca_b))
+    auths.push(db_auth(ca_b))
+    let raw = build_event_log(true, auths)
+    let certs = parse_tpm2_pcr7_db_authorities(raw)?
+    assert certs.len() == 2
+    assert certs[0][4] == 0xaa
+    assert certs[1][4] == 0xbb
+}
+
+test "pcr7 zero authorities" {
+    let raw = build_event_log(true, Vec.new<TestAuth>())
+    let certs = parse_tpm2_pcr7_db_authorities(raw)?
+    assert certs.len() == 0
+}
+
+test "pcr7 sha1-only event03 log" {
+    let ca_a = Vec.new<u8>()
+    ca_a.push(0xaa)
+    let ca_b = Vec.new<u8>()
+    ca_b.push(0xbb)
+    let auths = Vec.new<TestAuth>()
+    auths.push(db_auth(ca_a))
+    auths.push(dbx_auth(ca_b))
+    let raw = build_event_log(false, auths)
+    let certs = parse_tpm2_pcr7_db_authorities(raw)?
+    assert certs.len() == 1
+    assert certs[0][0] == 0xaa
+}
+
+test "pcr7 legacy tcg12 log without spec id" {
+    let ca_a = Vec.new<u8>()
+    ca_a.push(0xaa)
+    let ca_b = Vec.new<u8>()
+    ca_b.push(0xbb)
+    let auths = Vec.new<TestAuth>()
+    auths.push(db_auth(ca_a))
+    auths.push(shim_auth(ca_b))
+    auths.push(db_auth(ca_b))
+    let raw = build_legacy_log("", auths)
+    let certs = parse_tpm2_pcr7_db_authorities(raw)?
+    assert certs.len() == 2
+    assert certs[0][0] == 0xaa
+    assert certs[1][0] == 0xbb
+}
+
+test "pcr7 legacy event00 and event02 spec id" {
+    for sig in ["Spec ID Event00", "Spec ID Event02"] {
+        let ca_a = Vec.new<u8>()
+        ca_a.push(0xaa)
+        let auths = Vec.new<TestAuth>()
+        auths.push(db_auth(ca_a))
+        let raw = build_legacy_log(sig, auths)
+        let certs = parse_tpm2_pcr7_db_authorities(raw)?
+        assert certs.len() == 1
+        assert certs[0][0] == 0xaa
+    }
+}
+
+test "pcr7 corrupt digest fails closed" {
+    let ca_a = Vec.new<u8>()
+    ca_a.push(0x30)
+    ca_a.push(0x82)
+    ca_a.push(0x01)
+    ca_a.push(0x0a)
+    ca_a.push(0xaa)
+    let auths = Vec.new<TestAuth>()
+    auths.push(db_auth(ca_a))
+    let raw = build_event_log(true, auths)
+    raw[raw.len() - 1] = raw[raw.len() - 1] ^ 1
+    assert (try { parse_tpm2_pcr7_db_authorities(raw)?; true }).is_err()
+}
+
+test "pcr7 truncated and malformed fail closed" {
+    let empty = std.bytes.of_str("")
+    assert (try { parse_tpm2_pcr7_db_authorities(empty)?; true }).is_err()
+    let short: [u8; 31] = [0; 31]
+    assert (try { parse_tpm2_pcr7_db_authorities(short)?; true }).is_err()
+    let zeros: [u8; 64] = [0; 64]
+    assert (try { parse_tpm2_pcr7_db_authorities(zeros)?; true }).is_err()
+
+    let bad_sig = build_event_log(true, Vec.new<TestAuth>())
+    bad_sig[32] = bad_sig[32] ^ 0xff
+    assert (try { parse_tpm2_pcr7_db_authorities(bad_sig)?; true }).is_err()
+
+    // Truncated trailing record.
+    let trunc = build_event_log(true, Vec.new<TestAuth>())
+    trunc.push(0x07)
+    trunc.push(0)
+    trunc.push(0)
+    assert (try { parse_tpm2_pcr7_db_authorities(trunc)?; true }).is_err()
+}
